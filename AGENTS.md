@@ -1,0 +1,21 @@
+# Synapse Editor agent contract
+
+- The authority is a C17 lossless UTF-8 source buffer with half-open byte-range
+  edits. Unknown Markdown syntax must survive byte-for-byte outside edited ranges.
+- Prove behavior through versioned direct-argv JSON contracts before publishing
+  a shared-library ABI or integrating a GUI.
+- Opening, previewing, undo and redo never mutate source files. Writes require an
+  explicit flag, the original SHA-256, stable file identity and atomic exchange.
+- Reject symlinks, hard-linked files, special files, foreign-owned files, invalid
+  UTF-8, embedded NUL, split-code-point ranges and inputs beyond declared bounds.
+- Preserve POSIX permissions and bounded extended attributes. Never shell-evaluate
+  paths, plan text, metadata or commands.
+- Keep history, source, plan, JSON output, operation count and temporary files
+  bounded. Failed or conflicting writes must leave no temporary artifact.
+- Markdown parsing and semantic transformations belong to Synapse Doc. This
+  component edits raw source ranges and must not normalize Markdown.
+- Human CLI output is deterministic `en_US`; JSON identifiers are locale-neutral.
+- Pass strict GCC/Clang, ASan/UBSan, analyzer, concurrency/conflict, hostile path,
+  reproducibility, hardening and x86-64-baseline gates before packaging.
+- Packaging belongs only in `synapse-pkgbuilds/synapse-editor`; do not add a
+  PKGBUILD, install on a live system or compose into Synapse OS before acceptance.
