@@ -1,0 +1,93 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+#ifndef SYNAPSE_EDITOR_INTERNAL_H
+#define SYNAPSE_EDITOR_INTERNAL_H
+
+#include <stddef.h>
+#include <sys/types.h>
+
+#define SE_VERSION "0.1.0-alpha.1"
+#define SE_PATH_LIMIT 4096U
+#define SE_DOCUMENT_LIMIT (16U * 1024U * 1024U)
+#define SE_PLAN_LIMIT (8U * 1024U * 1024U)
+#define SE_OUTPUT_LIMIT (64U * 1024U * 1024U)
+#define SE_HISTORY_LIMIT (64U * 1024U * 1024U)
+#define SE_MAX_OPERATIONS 4096U
+#define SE_MAX_XATTR_NAMES (64U * 1024U)
+#define SE_MAX_XATTR_BYTES (1024U * 1024U)
+#define SE_HASH_HEX_SIZE 65U
+#define SE_MAX_PATH_DEPTH 64U
+#define SE_WATCH_TIMEOUT_MAX_MS 30000
+
+#define SE_SAVE_OK 0
+#define SE_SAVE_CONFLICT 1
+#define SE_SAVE_ERROR (-1)
+
+typedef struct {
+    size_t start;
+    unsigned char *removed;
+    size_t removed_size;
+    unsigned char *inserted;
+    size_t inserted_size;
+} se_change;
+
+typedef struct {
+    unsigned char *data;
+    size_t size;
+    size_t capacity;
+    char base_sha256[SE_HASH_HEX_SIZE];
+    size_t base_size;
+    int directory_fd;
+    char *name;
+    dev_t base_device;
+    ino_t base_inode;
+    se_change *undo;
+    size_t undo_count;
+    size_t undo_capacity;
+    se_change *redo;
+    size_t redo_count;
+    size_t redo_capacity;
+    size_t history_bytes;
+} se_document;
+
+typedef struct {
+    char base_sha256[SE_HASH_HEX_SIZE];
+    size_t base_bytes;
+    size_t operations;
+    size_t replacements;
+    size_t undos;
+    size_t redos;
+} se_plan_stats;
+
+void se_document_init(se_document *document);
+void se_document_free(se_document *document);
+int se_document_open(se_document *document, const char *path,
+                     char *error, size_t error_size);
+int se_document_replace(se_document *document, size_t start, size_t end,
+                        const unsigned char *text, size_t text_size,
+                        char *error, size_t error_size);
+int se_document_undo(se_document *document, char *error, size_t error_size);
+int se_document_redo(se_document *document, char *error, size_t error_size);
+int se_document_save(se_document *document, int *wrote,
+                     char *error, size_t error_size);
+int se_document_watch(se_document *document, int timeout_ms, int *changed,
+                      char *error, size_t error_size);
+int se_document_changed(const se_document *document);
+int se_document_sha256(const se_document *document,
+                       char output[SE_HASH_HEX_SIZE]);
+
+int se_utf8_valid(const unsigned char *data, size_t size);
+int se_utf8_boundary(const unsigned char *data, size_t size, size_t offset);
+int se_sha256(const void *data, size_t size, char output[SE_HASH_HEX_SIZE]);
+int se_read_regular_path(const char *path, size_t limit,
+                         unsigned char **data_out, size_t *size_out,
+                         char *error, size_t error_size);
+
+int se_apply_plan_file(se_document *document, const char *plan_path,
+                       se_plan_stats *stats, char *error, size_t error_size);
+char *se_document_json(const se_document *document, size_t *size_out);
+char *se_result_json(const se_document *document, const se_plan_stats *stats,
+                     int wrote, size_t *size_out);
+char *se_watch_json(const char *base_sha256, int timeout_ms, int changed,
+                    size_t *size_out);
+
+#endif

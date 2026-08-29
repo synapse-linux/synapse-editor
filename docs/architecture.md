@@ -1,0 +1,83 @@
+# Architecture
+
+```text
+owned regular UTF-8 file
+        │ descriptor-relative open, no symlinks/hardlinks
+        ▼
+lossless source buffer + base SHA-256/device/inode
+        │
+        ├── exact synapse.editor.plan/v1
+        │       ├── replace [startByte,endByte)
+        │       ├── undo
+        │       └── redo
+        ▼
+bounded current buffer + inverse history
+        │
+        ├── preview ─────────► synapse.editor.result/v1
+        │
+        ├── watch/inotify ───► synapse.editor.watch/v1
+        │
+        └── explicit --write
+                │ verify base identity/hash
+                │ private same-directory temporary
+                │ preserve mode + bounded xattrs; fsync
+                │ verify base identity/hash again
+                │ renameat2(RENAME_EXCHANGE)
+                │ verify exchanged original or roll back
+                ▼
+             new source
+```
+
+## Lossless editing boundary
+
+The buffer contains the exact bytes loaded from the source. The editor accepts
+only valid non-NUL UTF-8, but assigns no meaning to Markdown constructs. A
+replacement changes exactly one half-open byte range. Prefix, suffix, line
+endings, frontmatter ordering, whitespace and unknown extensions remain
+byte-identical unless the plan explicitly selects them.
+
+Every replacement stores both removed and inserted bytes. Undo applies the
+inverse without creating a new history entry; redo reapplies the original.
+Applying a new edit after undo clears the redo branch. Source/result size,
+operation count and combined history payload have independent bounds. Ranges
+that split a UTF-8 code point fail before mutation.
+
+Synapse Doc remains the parser and source-range authority. A future Knowledge
+client can combine `synapse.doc.links/v1` ranges with this editor contract without
+copying either implementation.
+
+## File-system boundary
+
+Paths are walked one component at a time with directory descriptors and
+`O_NOFOLLOW`; parent traversal components are rejected. The source and plan must
+be current-user-owned regular files with exactly one hard link. The final parent
+directory must be owned by the current user and not group/world writable. No
+absolute path is emitted in contracts.
+
+Opening captures SHA-256, byte count, device and inode. `baseSha256` in the plan
+must match before operations run. Saving verifies the original identity and hash
+before and after preparing the replacement.
+
+Publication uses a private same-directory file with a random name. The editor
+copies mode and bounded extended attributes, syncs the file, and exchanges it
+atomically with the source. The old source remains at the temporary name until
+its device, inode and SHA-256 are verified. A race discovered after exchange is
+exchanged back; only a verified publication removes the old source and syncs the
+directory. There is deliberately no weaker rename fallback when atomic exchange
+is unavailable.
+
+## Watch boundary
+
+The watcher attaches inotify to the already-open parent descriptor through
+`/proc/self/fd`. It never trusts an event as proof of a content change. After
+installation and after every bounded event batch it performs the same device,
+inode and SHA-256 verification. Events for other files therefore remain inert;
+queue overflow fails conservatively as changed. The wait is monotonic-clock
+bounded to 30 seconds.
+
+## Integration boundary
+
+This repository exposes exact-major process contracts and an internal C core.
+No installed header or shared-library ABI exists in Alpha 1. This keeps future
+ABI design subordinate to proven Knowledge/Doc/Files usage rather than freezing
+premature structures. The CLI itself is useful over SSH and without Wayland.

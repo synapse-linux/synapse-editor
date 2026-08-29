@@ -1,0 +1,206 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+#define _GNU_SOURCE
+
+#include "editor_internal.h"
+
+#include <assert.h>
+#include <dirent.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/stat.h>
+#include <sys/types.h>
+#include <sys/xattr.h>
+#include <unistd.h>
+
+static void write_file(const char *path, const void *data, size_t size, mode_t mode) {
+    int file = open(path, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, mode);
+    assert(file >= 0);
+    const unsigned char *cursor = data;
+    size_t used = 0;
+    while (used < size) {
+        ssize_t count = write(file, cursor + used, size - used);
+        assert(count > 0);
+        used += (size_t)count;
+    }
+    assert(fchmod(file, mode) == 0);
+    assert(fsync(file) == 0);
+    assert(close(file) == 0);
+}
+
+static char *read_file(const char *path, size_t *size_out) {
+    int file = open(path, O_RDONLY | O_CLOEXEC);
+    assert(file >= 0);
+    struct stat status;
+    assert(fstat(file, &status) == 0 && status.st_size >= 0);
+    size_t size = (size_t)status.st_size;
+    char *data = malloc(size + 1U);
+    assert(data != NULL);
+    size_t used = 0;
+    while (used < size) {
+        ssize_t count = read(file, data + used, size - used);
+        assert(count > 0);
+        used += (size_t)count;
+    }
+    data[size] = '\0';
+    assert(close(file) == 0);
+    *size_out = size;
+    return data;
+}
+
+static void assert_no_temporaries(const char *directory) {
+    DIR *stream = opendir(directory);
+    assert(stream != NULL);
+    struct dirent *entry;
+    while ((entry = readdir(stream)) != NULL)
+        assert(strncmp(entry->d_name, ".synapse-editor-", 16U) != 0);
+    assert(closedir(stream) == 0);
+}
+
+int main(void) {
+    char root[] = "/tmp/synapse-editor-unit.XXXXXX";
+    assert(mkdtemp(root) != NULL);
+    assert(chmod(root, 0700) == 0);
+    char path[SE_PATH_LIMIT + 1U];
+    assert(snprintf(path, sizeof(path), "%s/note.md", root) > 0);
+    static const char original[] = "---\nunknown: !future value\n---\n# Héllo\n[[Target]]\n";
+    write_file(path, original, sizeof(original) - 1U, 0640);
+
+    int xattrs_supported = setxattr(path, "user.synapse-editor-test", "value", 5U, 0) == 0;
+    if (!xattrs_supported) assert(errno == ENOTSUP || errno == EOPNOTSUPP);
+
+    char error[512] = {0};
+    se_document document; se_document_init(&document);
+    assert(se_document_open(&document, path, error, sizeof(error)) == 0);
+    assert(document.size == sizeof(original) - 1U);
+    assert(memcmp(document.data, original, document.size) == 0);
+    const char *heading = strstr((const char *)document.data, "Héllo");
+    assert(heading != NULL);
+    size_t start = (size_t)(heading - (const char *)document.data);
+    static const unsigned char replacement[] = "Knowledge";
+    assert(se_document_replace(&document, start, start + strlen("Héllo"),
+                               replacement, sizeof(replacement) - 1U,
+                               error, sizeof(error)) == 0);
+    assert(se_document_changed(&document));
+    assert(se_document_undo(&document, error, sizeof(error)) == 0);
+    assert(!se_document_changed(&document));
+    assert(se_document_redo(&document, error, sizeof(error)) == 0);
+    assert(se_document_changed(&document));
+    int wrote = 0;
+    assert(se_document_save(&document, &wrote, error, sizeof(error)) == SE_SAVE_OK);
+    assert(wrote == 1);
+    se_document_free(&document);
+
+    size_t published_size = 0;
+    char *published = read_file(path, &published_size);
+    assert(strstr(published, "# Knowledge") != NULL);
+    assert(strstr(published, "unknown: !future value") != NULL);
+    assert(strstr(published, "[[Target]]") != NULL);
+    struct stat published_status;
+    assert(stat(path, &published_status) == 0);
+    assert((published_status.st_mode & 0777) == 0640);
+    if (xattrs_supported) {
+        char value[8] = {0};
+        assert(getxattr(path, "user.synapse-editor-test", value, sizeof(value)) == 5);
+        assert(memcmp(value, "value", 5U) == 0);
+    }
+    free(published);
+    assert_no_temporaries(root);
+
+    se_document first, second;
+    se_document_init(&first); se_document_init(&second);
+    assert(se_document_open(&first, path, error, sizeof(error)) == 0);
+    assert(se_document_open(&second, path, error, sizeof(error)) == 0);
+    static const unsigned char first_text[] = "FIRST\n";
+    static const unsigned char second_text[] = "SECOND\n";
+    assert(se_document_replace(&first, 0, first.size, first_text,
+                               sizeof(first_text) - 1U, error, sizeof(error)) == 0);
+    assert(se_document_replace(&second, 0, second.size, second_text,
+                               sizeof(second_text) - 1U, error, sizeof(error)) == 0);
+    assert(se_document_save(&first, &wrote, error, sizeof(error)) == SE_SAVE_OK
+           && wrote == 1);
+    assert(se_document_save(&second, &wrote, error, sizeof(error)) == SE_SAVE_CONFLICT);
+    published = read_file(path, &published_size);
+    assert(published_size == sizeof(first_text) - 1U
+           && memcmp(published, first_text, published_size) == 0);
+    free(published);
+    se_document_free(&first); se_document_free(&second);
+    assert_no_temporaries(root);
+
+    se_document identity; se_document_init(&identity);
+    assert(se_document_open(&identity, path, error, sizeof(error)) == 0);
+    char replacement_path[SE_PATH_LIMIT + 1U];
+    assert(snprintf(replacement_path, sizeof(replacement_path), "%s/replacement.md", root) > 0);
+    write_file(replacement_path, first_text, sizeof(first_text) - 1U, 0640);
+    assert(rename(replacement_path, path) == 0);
+    assert(se_document_replace(&identity, 0, identity.size, second_text,
+                               sizeof(second_text) - 1U, error, sizeof(error)) == 0);
+    assert(se_document_save(&identity, &wrote, error, sizeof(error)) == SE_SAVE_CONFLICT);
+    se_document_free(&identity);
+    assert_no_temporaries(root);
+
+    write_file(path, first_text, sizeof(first_text) - 1U, 0600);
+    se_document parent_conflict; se_document_init(&parent_conflict);
+    assert(se_document_open(&parent_conflict, path, error, sizeof(error)) == 0);
+    assert(se_document_replace(&parent_conflict, 0, parent_conflict.size,
+                               second_text, sizeof(second_text) - 1U,
+                               error, sizeof(error)) == 0);
+    assert(chmod(root, 0777) == 0);
+    assert(se_document_save(&parent_conflict, &wrote, error, sizeof(error))
+           == SE_SAVE_CONFLICT);
+    assert(chmod(root, 0700) == 0);
+    se_document_free(&parent_conflict);
+    published = read_file(path, &published_size);
+    assert(published_size == sizeof(first_text) - 1U
+           && memcmp(published, first_text, published_size) == 0);
+    free(published);
+    assert_no_temporaries(root);
+
+    static const unsigned char unicode[] = {'A', 0xc3U, 0xa9U, 'B', '\n'};
+    write_file(path, unicode, sizeof(unicode), 0600);
+    se_document split; se_document_init(&split);
+    assert(se_document_open(&split, path, error, sizeof(error)) == 0);
+    assert(se_document_replace(&split, 2U, 2U, (const unsigned char *)"x", 1U,
+                               error, sizeof(error)) != 0);
+    assert(se_document_undo(&split, error, sizeof(error)) != 0);
+    se_document_free(&split);
+
+    char hardlink_path[SE_PATH_LIMIT + 1U];
+    assert(snprintf(hardlink_path, sizeof(hardlink_path), "%s/hard.md", root) > 0);
+    assert(link(path, hardlink_path) == 0);
+    se_document rejected; se_document_init(&rejected);
+    assert(se_document_open(&rejected, path, error, sizeof(error)) != 0);
+    assert(unlink(hardlink_path) == 0);
+
+    char symlink_path[SE_PATH_LIMIT + 1U];
+    assert(snprintf(symlink_path, sizeof(symlink_path), "%s/link.md", root) > 0);
+    assert(symlink("note.md", symlink_path) == 0);
+    assert(se_document_open(&rejected, symlink_path, error, sizeof(error)) != 0);
+    assert(unlink(symlink_path) == 0);
+
+    char directory[SE_PATH_LIMIT + 1U], directory_link[SE_PATH_LIMIT + 1U];
+    assert(snprintf(directory, sizeof(directory), "%s/sub", root) > 0);
+    assert(snprintf(directory_link, sizeof(directory_link), "%s/sub-link", root) > 0);
+    assert(mkdir(directory, 0700) == 0);
+    assert(symlink("sub", directory_link) == 0);
+    char nested_path[SE_PATH_LIMIT + 1U];
+    assert(snprintf(nested_path, sizeof(nested_path), "%s/note.md", directory_link) > 0);
+    assert(se_document_open(&rejected, nested_path, error, sizeof(error)) != 0);
+    assert(unlink(directory_link) == 0);
+    assert(rmdir(directory) == 0);
+
+    static const unsigned char invalid_utf8[] = {0xc3U, 0x28U};
+    write_file(path, invalid_utf8, sizeof(invalid_utf8), 0600);
+    assert(se_document_open(&rejected, path, error, sizeof(error)) != 0);
+    static const unsigned char embedded_nul[] = {'a', 0, 'b'};
+    write_file(path, embedded_nul, sizeof(embedded_nul), 0600);
+    assert(se_document_open(&rejected, path, error, sizeof(error)) != 0);
+    se_document_free(&rejected);
+
+    assert(unlink(path) == 0);
+    assert(rmdir(root) == 0);
+    puts("synapse-editor unit tests: PASS");
+    return 0;
+}

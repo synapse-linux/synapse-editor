@@ -1,0 +1,313 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+binary=${1:?synapse-editor binary required}
+root=$(mktemp -d)
+trap 'rm -rf "$root"' EXIT
+chmod 0700 "$root"
+
+[[ $($binary --version) == 'synapse-editor 0.1.0-alpha.1' ]]
+$binary --help | grep -Fq 'Lossless bounded UTF-8 source editing'
+
+source_file="$root/Knowledge Note.md"
+cat >"$source_file" <<'EOF'
+---
+future: !unknown tagged-value
+---
+# Title
+
+A café links to [[Target]].
+
+```future-language
+opaque::<syntax>
+```
+EOF
+chmod 0640 "$source_file"
+cp "$source_file" "$root/original.md"
+
+$binary inspect "$source_file" --format json >"$root/inspect.json"
+python - "$source_file" "$root/inspect.json" <<'PY'
+import hashlib,json,os,sys
+source,receipt=sys.argv[1:]
+data=open(source,'rb').read(); value=json.load(open(receipt))
+assert set(value)=={'schema','sourceSha256','sourceBytes','text'}
+assert value['schema']=='synapse.editor.document/v1'
+assert value['sourceSha256']==hashlib.sha256(data).hexdigest()
+assert value['sourceBytes']==len(data)
+assert value['text'].encode()==data
+assert os.path.realpath(source) not in open(receipt).read()
+PY
+
+# BOM, CRLF, whitespace and unknown syntax survive a complete inspect/plan cycle.
+python - "$root/crlf.md" "$root/crlf-plan.json" <<'PY'
+import hashlib,json,sys
+source,plan=sys.argv[1:]
+data=b'\xef\xbb\xbf---\r\nfuture: !tag value  \r\n---\r\n# Heading\r\n'
+open(source,'wb').write(data)
+json.dump({'schema':'synapse.editor.plan/v1','baseSha256':hashlib.sha256(data).hexdigest(),
+ 'operations':[{'op':'replace','startByte':len(data),'endByte':len(data),'text':'x'},
+               {'op':'undo'}]},open(plan,'w'),separators=(',',':'))
+PY
+cp "$root/crlf.md" "$root/crlf-before.md"
+$binary inspect "$root/crlf.md" --format json >"$root/crlf-inspect.json"
+$binary apply "$root/crlf.md" --plan "$root/crlf-plan.json" --write \
+  --format json >"$root/crlf-result.json"
+cmp "$root/crlf.md" "$root/crlf-before.md"
+python - "$root/crlf-before.md" "$root/crlf-inspect.json" "$root/crlf-result.json" <<'PY'
+import json,sys
+data=open(sys.argv[1],'rb').read(); inspect=json.load(open(sys.argv[2])); result=json.load(open(sys.argv[3]))
+assert inspect['text'].encode()==data and result['text'].encode()==data
+assert result['changed'] is False and result['wrote'] is False
+PY
+
+: >"$root/empty.md"
+$binary inspect "$root/empty.md" --format json | python -c '
+import json,sys
+value=json.load(sys.stdin)
+assert value["sourceBytes"]==0 and value["text"]==""
+'
+
+python - "$source_file" "$root/edit-plan.json" <<'PY'
+import hashlib,json,sys
+source,plan=sys.argv[1:]
+data=open(source,'rb').read(); start=data.index(b'Title')
+value={
+ 'schema':'synapse.editor.plan/v1',
+ 'baseSha256':hashlib.sha256(data).hexdigest(),
+ 'operations':[
+  {'op':'replace','startByte':start,'endByte':start+5,'text':'Knowledge'},
+  {'op':'replace','startByte':len(data)+4,'endByte':len(data)+4,'text':'\nTail [[New]].\n'},
+  {'op':'undo'},
+  {'op':'redo'}
+ ]
+}
+json.dump(value,open(plan,'w'),ensure_ascii=False,separators=(',',':'))
+PY
+
+$binary apply "$source_file" --plan "$root/edit-plan.json" --format json \
+  >"$root/preview.json"
+cmp "$source_file" "$root/original.md"
+python - "$root/preview.json" <<'PY'
+import hashlib,json,sys
+value=json.load(open(sys.argv[1])); text=value['text'].encode()
+assert set(value)=={
+ 'schema','baseSha256','resultSha256','baseBytes','resultBytes',
+ 'changed','wrote','summary','text'}
+assert value['schema']=='synapse.editor.result/v1'
+assert value['changed'] is True and value['wrote'] is False
+assert value['resultSha256']==hashlib.sha256(text).hexdigest()
+assert value['resultBytes']==len(text)
+assert '# Knowledge' in value['text'] and 'Tail [[New]].' in value['text']
+assert 'future: !unknown tagged-value' in value['text']
+assert 'opaque::<syntax>' in value['text']
+assert value['summary']=={
+ 'operations':4,'replacements':2,'undos':1,'redos':1,
+ 'undoDepth':2,'redoDepth':0}
+PY
+
+$binary apply "$source_file" --plan "$root/edit-plan.json" --write --format json \
+  >"$root/written.json"
+python - "$source_file" "$root/preview.json" "$root/written.json" <<'PY'
+import json,stat,sys
+source,preview_path,written_path=sys.argv[1:]
+preview=json.load(open(preview_path)); written=json.load(open(written_path))
+assert written['wrote'] is True and written['changed'] is True
+assert written['text']==preview['text']
+assert open(source,encoding='utf-8').read()==preview['text']
+assert stat.S_IMODE(__import__('os').stat(source).st_mode)==0o640
+PY
+! find "$root" -maxdepth 1 -name '.synapse-editor-*.tmp' | grep -q .
+
+# The stale original plan is a typed conflict and never changes the source.
+cp "$source_file" "$root/before-stale.md"
+set +e
+$binary apply "$source_file" --plan "$root/edit-plan.json" --write \
+  >"$root/stale.out" 2>"$root/stale.err"
+status=$?
+set -e
+[[ $status == 3 ]]
+grep -Fq 'conflict: plan base SHA-256 does not match source' "$root/stale.err"
+cmp "$source_file" "$root/before-stale.md"
+
+# A replace followed by undo is byte-identical and --write avoids inode churn.
+python - "$source_file" "$root/noop-plan.json" <<'PY'
+import hashlib,json,sys
+data=open(sys.argv[1],'rb').read()
+json.dump({'schema':'synapse.editor.plan/v1',
+ 'baseSha256':hashlib.sha256(data).hexdigest(),
+ 'operations':[{'op':'replace','startByte':0,'endByte':0,'text':'temporary'},
+               {'op':'undo'}]},open(sys.argv[2],'w'),separators=(',',':'))
+PY
+inode_before=$(stat -c %i "$source_file")
+$binary apply "$source_file" --plan "$root/noop-plan.json" --write --format json \
+  >"$root/noop.json"
+inode_after=$(stat -c %i "$source_file")
+[[ $inode_before == "$inode_after" ]]
+python - "$root/noop.json" <<'PY'
+import json,sys
+value=json.load(open(sys.argv[1]))
+assert value['changed'] is False and value['wrote'] is False
+assert value['summary']['undoDepth']==0 and value['summary']['redoDepth']==1
+PY
+
+# Byte ranges cannot split UTF-8 code points.
+python - "$source_file" "$root/split-plan.json" <<'PY'
+import hashlib,json,sys
+data=open(sys.argv[1],'rb').read(); continuation=data.index('é'.encode())+1
+json.dump({'schema':'synapse.editor.plan/v1',
+ 'baseSha256':hashlib.sha256(data).hexdigest(),
+ 'operations':[{'op':'replace','startByte':continuation,
+                'endByte':continuation,'text':'x'}]},open(sys.argv[2],'w'),separators=(',',':'))
+PY
+if $binary apply "$source_file" --plan "$root/split-plan.json" >/dev/null 2>&1; then
+  echo 'accepted a split UTF-8 range' >&2; exit 1
+fi
+
+# Competing writers using the same base have exactly one winner; the loser is a
+# typed conflict and no exchanged original is stranded.
+race_source="$root/race.md"
+python - "$root/race-a.json" "$root/race-b.json" <<'PY'
+import hashlib,json,sys
+base=b'base\n'; digest=hashlib.sha256(base).hexdigest()
+for path,text in zip(sys.argv[1:],('A\n','B\n')):
+ json.dump({'schema':'synapse.editor.plan/v1','baseSha256':digest,
+  'operations':[{'op':'replace','startByte':0,'endByte':len(base),'text':text}]},
+  open(path,'w'),separators=(',',':'))
+PY
+for sequence in 1 2 3 4 5 6 7 8 9 10; do
+  printf 'base\n' >"$race_source"
+  $binary apply "$race_source" --plan "$root/race-a.json" --write \
+    >"$root/race-a.out" 2>"$root/race-a.err" &
+  first_pid=$!
+  $binary apply "$race_source" --plan "$root/race-b.json" --write \
+    >"$root/race-b.out" 2>"$root/race-b.err" &
+  second_pid=$!
+  set +e
+  wait "$first_pid"; first_status=$?
+  wait "$second_pid"; second_status=$?
+  set -e
+  if ! { [[ $first_status == 0 && $second_status == 3 ]] \
+          || [[ $first_status == 3 && $second_status == 0 ]]; }; then
+    echo "competing writer statuses: $first_status $second_status" >&2; exit 1
+  fi
+  race_value=$(cat "$race_source")
+  [[ $race_value == A || $race_value == B ]]
+  ! find "$root" -maxdepth 1 -name '.synapse-editor-*.tmp' | grep -q .
+done
+
+# The bounded watcher reports both pre-existing and in-window source conflicts,
+# while unrelated directory events do not become false note changes.
+watched="$root/watched.md"
+cp "$source_file" "$watched"
+old_watch_hash=$(sha256sum "$watched" | cut -d' ' -f1)
+$binary watch "$watched" --base-sha256 "$old_watch_hash" --timeout-ms 0 \
+  --format json >"$root/watch-unchanged.json"
+$binary watch "$watched" --base-sha256 "$old_watch_hash" --timeout-ms 2000 \
+  --format json >"$root/watch-changed.json" &
+watch_pid=$!
+sleep 0.1
+printf '%s\n' 'external change' >>"$watched"
+wait "$watch_pid"
+$binary watch "$watched" --base-sha256 "$old_watch_hash" --timeout-ms 2000 \
+  --format json >"$root/watch-stale.json"
+new_watch_hash=$(sha256sum "$watched" | cut -d' ' -f1)
+$binary watch "$watched" --base-sha256 "$new_watch_hash" --timeout-ms 200 \
+  --format json >"$root/watch-unrelated.json" &
+watch_pid=$!
+sleep 0.05
+printf '%s\n' unrelated >"$root/unrelated.tmp"
+wait "$watch_pid"
+python - "$root/watch-unchanged.json" "$root/watch-changed.json" \
+         "$root/watch-stale.json" "$root/watch-unrelated.json" <<'PY'
+import json,sys
+values=[json.load(open(path)) for path in sys.argv[1:]]
+assert all(set(v)=={'schema','baseSha256','timeoutMs','changed'} for v in values)
+assert all(v['schema']=='synapse.editor.watch/v1' for v in values)
+assert values[0]['changed'] is False and values[0]['timeoutMs']==0
+assert values[1]['changed'] is True and values[1]['timeoutMs']==2000
+assert values[2]['changed'] is True
+assert values[3]['changed'] is False and values[3]['timeoutMs']==200
+PY
+
+# Exact contracts reject unknown operations, extra fields and plan symlinks.
+python - "$source_file" "$root/invalid-plan.json" "$root/extra-plan.json" <<'PY'
+import hashlib,json,sys
+source,invalid,extra=sys.argv[1:]; digest=hashlib.sha256(open(source,'rb').read()).hexdigest()
+json.dump({'schema':'synapse.editor.plan/v1','baseSha256':digest,
+ 'operations':[{'op':'execute'}]},open(invalid,'w'),separators=(',',':'))
+json.dump({'schema':'synapse.editor.plan/v1','baseSha256':digest,
+ 'operations':[],'extra':True},open(extra,'w'),separators=(',',':'))
+PY
+for plan in "$root/invalid-plan.json" "$root/extra-plan.json"; do
+  if $binary apply "$source_file" --plan "$plan" >/dev/null 2>&1; then
+    echo "accepted invalid plan: $plan" >&2; exit 1
+  fi
+done
+ln -s invalid-plan.json "$root/plan-link.json"
+if $binary apply "$source_file" --plan "$root/plan-link.json" >/dev/null 2>&1; then
+  echo 'followed plan symlink' >&2; exit 1
+fi
+
+# Shell-looking operands remain data and never execute.
+hostile="$root/note;touch PWNED.md"
+cp "$source_file" "$hostile"
+$binary inspect "$hostile" --format json >/dev/null
+[[ ! -e PWNED && ! -e "$root/PWNED" ]]
+
+# Source, plan and writable-parent bounds fail closed.
+truncate -s $((16 * 1024 * 1024 + 1)) "$root/oversize.md"
+if $binary inspect "$root/oversize.md" >/dev/null 2>&1; then
+  echo 'accepted oversized source' >&2; exit 1
+fi
+truncate -s $((8 * 1024 * 1024 + 1)) "$root/oversize-plan.json"
+if $binary apply "$source_file" --plan "$root/oversize-plan.json" >/dev/null 2>&1; then
+  echo 'accepted oversized plan' >&2; exit 1
+fi
+python - "$source_file" "$root/too-many-operations.json" <<'PY'
+import hashlib,json,sys
+data=open(sys.argv[1],'rb').read()
+json.dump({'schema':'synapse.editor.plan/v1','baseSha256':hashlib.sha256(data).hexdigest(),
+ 'operations':[{'op':'undo'} for _ in range(4097)]},open(sys.argv[2],'w'),separators=(',',':'))
+PY
+if $binary apply "$source_file" --plan "$root/too-many-operations.json" \
+   >/dev/null 2>&1; then
+  echo 'accepted operation count beyond bound' >&2; exit 1
+fi
+mkdir "$root/public"
+chmod 0777 "$root/public"
+cp "$source_file" "$root/public/note.md"
+if $binary inspect "$root/public/note.md" >/dev/null 2>&1; then
+  echo 'accepted group/world-writable parent' >&2; exit 1
+fi
+
+# CLI and JSON presentation are locale-neutral.
+LC_ALL=C.UTF-8 $binary inspect "$source_file" --format json >"$root/locale-c.json"
+LC_ALL=it_IT.UTF-8 $binary inspect "$source_file" --format json >"$root/locale-it.json"
+cmp "$root/locale-c.json" "$root/locale-it.json"
+LC_ALL=C.UTF-8 $binary apply "$source_file" --plan "$root/noop-plan.json" \
+  --format json >"$root/apply-locale-c.json"
+LC_ALL=it_IT.UTF-8 $binary apply "$source_file" --plan "$root/noop-plan.json" \
+  --format json >"$root/apply-locale-it.json"
+cmp "$root/apply-locale-c.json" "$root/apply-locale-it.json"
+LC_ALL=C.UTF-8 $binary watch "$source_file" \
+  --base-sha256 "$(sha256sum "$source_file" | cut -d' ' -f1)" --timeout-ms 0 \
+  --format json >"$root/watch-locale-c.json"
+LC_ALL=it_IT.UTF-8 $binary watch "$source_file" \
+  --base-sha256 "$(sha256sum "$source_file" | cut -d' ' -f1)" --timeout-ms 0 \
+  --format json >"$root/watch-locale-it.json"
+cmp "$root/watch-locale-c.json" "$root/watch-locale-it.json"
+
+# Unsupported argv and duplicate mutation flags fail as usage errors.
+set +e
+$binary inspect "$source_file" --format yaml >/dev/null 2>&1
+inspect_status=$?
+$binary apply "$source_file" --plan "$root/noop-plan.json" --write --write \
+  >/dev/null 2>&1
+apply_status=$?
+$binary watch "$source_file" --base-sha256 "$(sha256sum "$source_file" | cut -d' ' -f1)" \
+  --timeout-ms 30001 >/dev/null 2>&1
+watch_status=$?
+set -e
+[[ $inspect_status == 2 && $apply_status == 2 && $watch_status == 2 ]]
+
+echo 'synapse-editor CLI tests: PASS'

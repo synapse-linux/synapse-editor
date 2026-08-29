@@ -1,0 +1,207 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+#define _POSIX_C_SOURCE 200809L
+
+#include "editor_internal.h"
+
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+typedef enum { OUTPUT_TEXT, OUTPUT_JSON } output_format;
+
+static void usage(FILE *output) {
+    fputs("Usage:\n"
+          "  synapse-editor inspect FILE [--format text|json]\n"
+          "  synapse-editor apply FILE --plan PLAN [--write] [--format text|json]\n"
+          "  synapse-editor watch FILE --base-sha256 HASH [--timeout-ms 0..30000]\n"
+          "                            [--format text|json]\n"
+          "\n"
+          "Lossless bounded UTF-8 source editing. Apply previews by default;\n"
+          "source mutation requires --write and a matching base SHA-256.\n",
+          output);
+}
+
+static int parse_format(const char *value, output_format *format) {
+    if (strcmp(value, "text") == 0) *format = OUTPUT_TEXT;
+    else if (strcmp(value, "json") == 0) *format = OUTPUT_JSON;
+    else return -1;
+    return 0;
+}
+
+static void write_json(char *json, size_t size) {
+    fwrite(json, 1, size, stdout);
+    fputc('\n', stdout);
+    free(json);
+}
+
+static int command_inspect(int argc, char **argv) {
+    if (argc < 3) return 2;
+    output_format format = OUTPUT_TEXT;
+    for (int i = 3; i < argc; i++) {
+        if (strcmp(argv[i], "--format") == 0 && i + 1 < argc) {
+            if (parse_format(argv[++i], &format) != 0) return 2;
+        } else return 2;
+    }
+    char error[512] = {0};
+    se_document document; se_document_init(&document);
+    if (se_document_open(&document, argv[2], error, sizeof(error)) != 0) {
+        fprintf(stderr, "synapse-editor: %s\n",
+                error[0] ? error : "cannot open source document");
+        se_document_free(&document);
+        return 1;
+    }
+    if (format == OUTPUT_JSON) {
+        size_t size = 0;
+        char *json = se_document_json(&document, &size);
+        if (!json) { se_document_free(&document); return 1; }
+        write_json(json, size);
+    } else {
+        printf("Editor document: %zu bytes, SHA-256 %s\n",
+               document.size, document.base_sha256);
+    }
+    se_document_free(&document);
+    return 0;
+}
+
+static int valid_sha256(const char *value) {
+    if (!value || strlen(value) != 64U) return 0;
+    for (size_t i = 0; i < 64U; i++)
+        if (!((value[i] >= '0' && value[i] <= '9')
+              || (value[i] >= 'a' && value[i] <= 'f'))) return 0;
+    return 1;
+}
+
+static int command_apply(int argc, char **argv) {
+    if (argc < 5) return 2;
+    output_format format = OUTPUT_TEXT;
+    const char *plan = NULL;
+    int write_source = 0;
+    for (int i = 3; i < argc; i++) {
+        if (strcmp(argv[i], "--plan") == 0 && i + 1 < argc && !plan)
+            plan = argv[++i];
+        else if (strcmp(argv[i], "--write") == 0 && !write_source)
+            write_source = 1;
+        else if (strcmp(argv[i], "--format") == 0 && i + 1 < argc) {
+            if (parse_format(argv[++i], &format) != 0) return 2;
+        } else return 2;
+    }
+    if (!plan) return 2;
+    char error[512] = {0};
+    se_document document; se_document_init(&document);
+    if (se_document_open(&document, argv[2], error, sizeof(error)) != 0) {
+        fprintf(stderr, "synapse-editor: %s\n",
+                error[0] ? error : "cannot open source document");
+        se_document_free(&document);
+        return 1;
+    }
+    se_plan_stats stats;
+    int applied = se_apply_plan_file(&document, plan, &stats,
+                                     error, sizeof(error));
+    if (applied != SE_SAVE_OK) {
+        fprintf(stderr, "synapse-editor: %s\n",
+                error[0] ? error : "cannot apply editor plan");
+        se_document_free(&document);
+        return applied == SE_SAVE_CONFLICT ? 3 : 1;
+    }
+    int wrote = 0;
+    if (write_source) {
+        int saved = se_document_save(&document, &wrote, error, sizeof(error));
+        if (saved != SE_SAVE_OK) {
+            fprintf(stderr, "synapse-editor: %s\n",
+                    error[0] ? error : "cannot save source document");
+            se_document_free(&document);
+            return saved == SE_SAVE_CONFLICT ? 3 : 1;
+        }
+    }
+    if (format == OUTPUT_JSON) {
+        size_t size = 0;
+        char *json = se_result_json(&document, &stats, wrote, &size);
+        if (!json) { se_document_free(&document); return 1; }
+        write_json(json, size);
+    } else {
+        char result_hash[SE_HASH_HEX_SIZE];
+        if (se_document_sha256(&document, result_hash) != 0) {
+            se_document_free(&document);
+            return 1;
+        }
+        int changed = document.size != stats.base_bytes
+                      || strcmp(result_hash, stats.base_sha256) != 0;
+        printf("Editor result: %zu bytes, changed %s, wrote %s, undo %zu, redo %zu\n",
+               document.size, changed ? "yes" : "no", wrote ? "yes" : "no",
+               document.undo_count, document.redo_count);
+    }
+    se_document_free(&document);
+    return 0;
+}
+
+static int command_watch(int argc, char **argv) {
+    if (argc < 5) return 2;
+    output_format format = OUTPUT_TEXT;
+    const char *base_hash = NULL;
+    int timeout_ms = 1000;
+    int timeout_seen = 0;
+    for (int i = 3; i < argc; i++) {
+        if (strcmp(argv[i], "--base-sha256") == 0 && i + 1 < argc && !base_hash)
+            base_hash = argv[++i];
+        else if (strcmp(argv[i], "--timeout-ms") == 0 && i + 1 < argc
+                 && !timeout_seen) {
+            char *end = NULL;
+            long value = strtol(argv[++i], &end, 10);
+            if (!end || *end || value < 0 || value > SE_WATCH_TIMEOUT_MAX_MS)
+                return 2;
+            timeout_ms = (int)value;
+            timeout_seen = 1;
+        } else if (strcmp(argv[i], "--format") == 0 && i + 1 < argc) {
+            if (parse_format(argv[++i], &format) != 0) return 2;
+        } else return 2;
+    }
+    if (!base_hash || !valid_sha256(base_hash)) return 2;
+    char error[512] = {0};
+    se_document document; se_document_init(&document);
+    if (se_document_open(&document, argv[2], error, sizeof(error)) != 0) {
+        fprintf(stderr, "synapse-editor: %s\n",
+                error[0] ? error : "cannot open watched source");
+        se_document_free(&document);
+        return 1;
+    }
+    int changed = strcmp(base_hash, document.base_sha256) != 0;
+    if (!changed && se_document_watch(&document, timeout_ms, &changed,
+                                      error, sizeof(error)) != 0) {
+        fprintf(stderr, "synapse-editor: %s\n",
+                error[0] ? error : "cannot watch source document");
+        se_document_free(&document);
+        return 1;
+    }
+    if (format == OUTPUT_JSON) {
+        size_t size = 0;
+        char *json = se_watch_json(base_hash, timeout_ms, changed, &size);
+        if (!json) { se_document_free(&document); return 1; }
+        write_json(json, size);
+    } else {
+        printf("Editor watch: changed %s, timeout %d ms\n",
+               changed ? "yes" : "no", timeout_ms);
+    }
+    se_document_free(&document);
+    return 0;
+}
+
+int main(int argc, char **argv) {
+    if (argc == 2 && strcmp(argv[1], "--version") == 0) {
+        puts("synapse-editor " SE_VERSION);
+        return 0;
+    }
+    if (argc == 2 && (strcmp(argv[1], "--help") == 0
+                      || strcmp(argv[1], "-h") == 0)) {
+        usage(stdout);
+        return 0;
+    }
+    int result = 2;
+    if (argc >= 2 && strcmp(argv[1], "inspect") == 0)
+        result = command_inspect(argc, argv);
+    else if (argc >= 2 && strcmp(argv[1], "apply") == 0)
+        result = command_apply(argc, argv);
+    else if (argc >= 2 && strcmp(argv[1], "watch") == 0)
+        result = command_watch(argc, argv);
+    if (result == 2) usage(stderr);
+    return result;
+}

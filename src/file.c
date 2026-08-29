@@ -1,0 +1,673 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+#define _GNU_SOURCE
+
+#include "editor_internal.h"
+
+#include <errno.h>
+#include <fcntl.h>
+#include <linux/fs.h>
+#include <poll.h>
+#include <stdarg.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/random.h>
+#include <sys/inotify.h>
+#include <sys/stat.h>
+#include <sys/syscall.h>
+#include <sys/types.h>
+#include <sys/xattr.h>
+#include <time.h>
+#include <unistd.h>
+
+static void set_error(char *error, size_t size, const char *format, ...) {
+    if (!error || size == 0) return;
+    va_list arguments;
+    va_start(arguments, format);
+    (void)vsnprintf(error, size, format, arguments);
+    va_end(arguments);
+}
+
+static int safe_component(const char *value) {
+    size_t size = strlen(value);
+    if (size == 0 || size > SE_PATH_LIMIT
+        || !se_utf8_valid((const unsigned char *)value, size)) return 0;
+    for (size_t i = 0; i < size; i++) {
+        unsigned char ch = (unsigned char)value[i];
+        if (ch < 0x20U || ch == 0x7fU || ch == '/') return 0;
+    }
+    return strcmp(value, ".") != 0 && strcmp(value, "..") != 0;
+}
+
+static int open_parent(const char *path, int *directory_out, char **name_out,
+                       char *error, size_t error_size) {
+    if (!path || !path[0] || strlen(path) > SE_PATH_LIMIT
+        || !se_utf8_valid((const unsigned char *)path, strlen(path))) {
+        set_error(error, error_size, "file path is missing, invalid or exceeds bound");
+        return -1;
+    }
+    const char *slash = strrchr(path, '/');
+    const char *name = slash ? slash + 1U : path;
+    if (!safe_component(name)) {
+        set_error(error, error_size, "file name is invalid or unsafe");
+        return -1;
+    }
+    size_t parent_size = slash ? (size_t)(slash - path) : 1U;
+    const char *parent_source = slash ? path : ".";
+    if (slash == path) parent_size = 1U;
+    char *parent = malloc(parent_size + 1U);
+    char *name_copy = strdup(name);
+    if (!parent || !name_copy) {
+        free(parent); free(name_copy);
+        set_error(error, error_size, "cannot allocate bounded file path");
+        return -1;
+    }
+    if (slash == path) memcpy(parent, "/", 2U);
+    else {
+        memcpy(parent, parent_source, parent_size);
+        parent[parent_size] = '\0';
+    }
+    int descriptor = open(path[0] == '/' ? "/" : ".",
+                          O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW);
+    if (descriptor < 0) {
+        free(parent); free(name_copy);
+        set_error(error, error_size, "cannot open path origin directory");
+        return -1;
+    }
+    unsigned depth = 0;
+    char *save = NULL;
+    for (char *component = strtok_r(parent, "/", &save); component;
+         component = strtok_r(NULL, "/", &save)) {
+        if (strcmp(component, ".") == 0 || component[0] == '\0') continue;
+        if (!safe_component(component) || ++depth > SE_MAX_PATH_DEPTH) {
+            close(descriptor); free(parent); free(name_copy);
+            set_error(error, error_size,
+                      "path contains an unsafe component or exceeds depth bound");
+            return -1;
+        }
+        int child = openat(descriptor, component,
+                           O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW);
+        if (child < 0) {
+            close(descriptor); free(parent); free(name_copy);
+            set_error(error, error_size,
+                      "cannot open non-symlink path component");
+            return -1;
+        }
+        close(descriptor);
+        descriptor = child;
+    }
+    free(parent);
+    struct stat directory_status;
+    if (fstat(descriptor, &directory_status) != 0
+        || !S_ISDIR(directory_status.st_mode)
+        || directory_status.st_uid != geteuid()
+        || (directory_status.st_mode & 0022) != 0) {
+        close(descriptor); free(name_copy);
+        set_error(error, error_size,
+                  "parent directory must be owned and not group/world writable");
+        return -1;
+    }
+    *directory_out = descriptor;
+    *name_out = name_copy;
+    return 0;
+}
+
+static int open_regular_at(int directory, const char *name, size_t limit,
+                           int *file_out, struct stat *status_out,
+                           char *error, size_t error_size) {
+    struct stat path_status;
+    if (fstatat(directory, name, &path_status, AT_SYMLINK_NOFOLLOW) != 0
+        || !S_ISREG(path_status.st_mode) || S_ISLNK(path_status.st_mode)) {
+        set_error(error, error_size, "source must be a regular non-symlink file");
+        return -1;
+    }
+    if (path_status.st_uid != geteuid() || path_status.st_nlink != 1) {
+        set_error(error, error_size,
+                  "source must be owned by the current user and have one link");
+        return -1;
+    }
+    if (path_status.st_size < 0 || (uint64_t)path_status.st_size > limit) {
+        set_error(error, error_size, "source file exceeds bounded size");
+        return -1;
+    }
+    int file = openat(directory, name, O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
+    if (file < 0) {
+        set_error(error, error_size, "cannot open regular source file");
+        return -1;
+    }
+    struct stat opened_status;
+    if (fstat(file, &opened_status) != 0 || !S_ISREG(opened_status.st_mode)
+        || opened_status.st_dev != path_status.st_dev
+        || opened_status.st_ino != path_status.st_ino
+        || opened_status.st_uid != geteuid() || opened_status.st_nlink != 1
+        || opened_status.st_size < 0
+        || (uint64_t)opened_status.st_size > limit) {
+        close(file);
+        set_error(error, error_size, "source identity changed while opening");
+        return -1;
+    }
+    *file_out = file;
+    *status_out = opened_status;
+    return 0;
+}
+
+static int read_fd_all(int file, const struct stat *initial, size_t limit,
+                       unsigned char **data_out, size_t *size_out,
+                       char *error, size_t error_size) {
+    if (initial->st_size < 0 || (uint64_t)initial->st_size > limit) {
+        set_error(error, error_size, "source size exceeds bound");
+        return -1;
+    }
+    size_t expected = (size_t)initial->st_size;
+    unsigned char *data = malloc(expected + 1U);
+    if (!data) {
+        set_error(error, error_size, "cannot allocate bounded source buffer");
+        return -1;
+    }
+    size_t used = 0;
+    while (used < expected) {
+        ssize_t count = read(file, data + used, expected - used);
+        if (count > 0) used += (size_t)count;
+        else if (count == 0) break;
+        else if (errno != EINTR) {
+            free(data);
+            set_error(error, error_size, "cannot read source file");
+            return -1;
+        }
+    }
+    unsigned char extra;
+    ssize_t extra_count;
+    do extra_count = read(file, &extra, 1U); while (extra_count < 0 && errno == EINTR);
+    struct stat final_status;
+    if (used != expected || extra_count != 0 || fstat(file, &final_status) != 0
+        || final_status.st_dev != initial->st_dev
+        || final_status.st_ino != initial->st_ino
+        || !S_ISREG(final_status.st_mode)
+        || final_status.st_uid != geteuid() || final_status.st_nlink != 1
+        || final_status.st_size != initial->st_size
+        || final_status.st_mtim.tv_sec != initial->st_mtim.tv_sec
+        || final_status.st_mtim.tv_nsec != initial->st_mtim.tv_nsec
+        || final_status.st_ctim.tv_sec != initial->st_ctim.tv_sec
+        || final_status.st_ctim.tv_nsec != initial->st_ctim.tv_nsec) {
+        free(data);
+        set_error(error, error_size, "source changed while reading");
+        return -1;
+    }
+    data[used] = '\0';
+    *data_out = data;
+    *size_out = used;
+    return 0;
+}
+
+int se_read_regular_path(const char *path, size_t limit,
+                         unsigned char **data_out, size_t *size_out,
+                         char *error, size_t error_size) {
+    if (!data_out || !size_out) return -1;
+    *data_out = NULL; *size_out = 0;
+    int directory = -1, file = -1;
+    char *name = NULL;
+    struct stat status;
+    if (open_parent(path, &directory, &name, error, error_size) != 0
+        || open_regular_at(directory, name, limit, &file, &status,
+                           error, error_size) != 0) {
+        if (file >= 0) close(file);
+        if (directory >= 0) close(directory);
+        free(name);
+        return -1;
+    }
+    int result = read_fd_all(file, &status, limit, data_out, size_out,
+                             error, error_size);
+    close(file); close(directory); free(name);
+    return result;
+}
+
+int se_document_open(se_document *document, const char *path,
+                     char *error, size_t error_size) {
+    if (!document || document->data || document->directory_fd >= 0) {
+        set_error(error, error_size, "editor document is already open or invalid");
+        return -1;
+    }
+    int directory = -1, file = -1;
+    char *name = NULL;
+    struct stat status;
+    unsigned char *data = NULL;
+    size_t size = 0;
+    if (open_parent(path, &directory, &name, error, error_size) != 0
+        || open_regular_at(directory, name, SE_DOCUMENT_LIMIT, &file, &status,
+                           error, error_size) != 0
+        || read_fd_all(file, &status, SE_DOCUMENT_LIMIT, &data, &size,
+                       error, error_size) != 0) goto fail;
+    if (!se_utf8_valid(data, size)) {
+        set_error(error, error_size, "source is not valid non-NUL UTF-8");
+        goto fail;
+    }
+    char hash[SE_HASH_HEX_SIZE];
+    if (se_sha256(data, size, hash) != 0) {
+        set_error(error, error_size, "cannot hash source document");
+        goto fail;
+    }
+    close(file);
+    document->data = data;
+    document->size = size;
+    document->capacity = size + 1U;
+    memcpy(document->base_sha256, hash, sizeof(hash));
+    document->base_size = size;
+    document->directory_fd = directory;
+    document->name = name;
+    document->base_device = status.st_dev;
+    document->base_inode = status.st_ino;
+    return 0;
+fail:
+    if (file >= 0) close(file);
+    if (directory >= 0) close(directory);
+    free(name); free(data);
+    return -1;
+}
+
+static int safe_directory_fd(int directory) {
+    struct stat status;
+    return fstat(directory, &status) == 0 && S_ISDIR(status.st_mode)
+           && status.st_uid == geteuid() && (status.st_mode & 0022) == 0;
+}
+
+static int verify_current(const se_document *document, int *file_out,
+                          struct stat *status_out, char *error,
+                          size_t error_size) {
+    if (!safe_directory_fd(document->directory_fd)) {
+        set_error(error, error_size, "conflict: source parent permissions changed");
+        return SE_SAVE_CONFLICT;
+    }
+    int file = -1;
+    struct stat status;
+    unsigned char *data = NULL;
+    size_t size = 0;
+    if (open_regular_at(document->directory_fd, document->name,
+                        SE_DOCUMENT_LIMIT, &file, &status,
+                        error, error_size) != 0) return SE_SAVE_CONFLICT;
+    if (status.st_dev != document->base_device
+        || status.st_ino != document->base_inode
+        || read_fd_all(file, &status, SE_DOCUMENT_LIMIT, &data, &size,
+                       error, error_size) != 0) {
+        close(file); free(data);
+        set_error(error, error_size, "conflict: source identity or content changed");
+        return SE_SAVE_CONFLICT;
+    }
+    char hash[SE_HASH_HEX_SIZE];
+    int matches = se_sha256(data, size, hash) == 0
+                  && size == document->base_size
+                  && strcmp(hash, document->base_sha256) == 0;
+    free(data);
+    if (!matches) {
+        close(file);
+        set_error(error, error_size, "conflict: source content changed since load");
+        return SE_SAVE_CONFLICT;
+    }
+    if (lseek(file, 0, SEEK_SET) < 0) {
+        close(file);
+        set_error(error, error_size, "cannot rewind verified source file");
+        return SE_SAVE_ERROR;
+    }
+    *file_out = file;
+    *status_out = status;
+    return SE_SAVE_OK;
+}
+
+static int copy_xattrs(int source, int destination, char *error,
+                       size_t error_size) {
+    ssize_t names_size = flistxattr(source, NULL, 0);
+    if (names_size < 0) {
+        if (errno == ENOTSUP) return 0;
+        set_error(error, error_size, "cannot enumerate source extended attributes");
+        return -1;
+    }
+    if ((size_t)names_size > SE_MAX_XATTR_NAMES) {
+        set_error(error, error_size, "extended attribute names exceed bound");
+        return -1;
+    }
+    if (names_size == 0) return 0;
+    char *names = malloc((size_t)names_size);
+    if (!names) return -1;
+    ssize_t loaded = flistxattr(source, names, (size_t)names_size);
+    if (loaded != names_size) {
+        free(names);
+        set_error(error, error_size, "extended attributes changed while reading");
+        return -1;
+    }
+    size_t offset = 0, aggregate = 0;
+    while (offset < (size_t)names_size) {
+        size_t remaining = (size_t)names_size - offset;
+        size_t name_size = strnlen(names + offset, remaining);
+        if (name_size == 0 || name_size == remaining) {
+            free(names);
+            set_error(error, error_size, "extended attribute name list is invalid");
+            return -1;
+        }
+        const char *name = names + offset;
+        ssize_t value_size = fgetxattr(source, name, NULL, 0);
+        if (value_size < 0 || (size_t)value_size > SE_MAX_XATTR_BYTES - aggregate) {
+            free(names);
+            set_error(error, error_size, "extended attribute data exceeds bound");
+            return -1;
+        }
+        void *value = value_size ? malloc((size_t)value_size) : NULL;
+        if (value_size && !value) { free(names); return -1; }
+        if (fgetxattr(source, name, value, (size_t)value_size) != value_size) {
+            free(value); free(names);
+            set_error(error, error_size, "extended attribute changed while copying");
+            return -1;
+        }
+        if (fsetxattr(destination, name, value, (size_t)value_size, 0) != 0) {
+            free(value); free(names);
+            set_error(error, error_size, "cannot preserve source extended attribute");
+            return -1;
+        }
+        free(value);
+        aggregate += (size_t)value_size;
+        offset += name_size + 1U;
+    }
+    free(names);
+    return 0;
+}
+
+static int random_bytes(void *output, size_t size) {
+    unsigned char *cursor = output;
+    size_t used = 0;
+    while (used < size) {
+        ssize_t count = getrandom(cursor + used, size - used, 0);
+        if (count > 0) used += (size_t)count;
+        else if (count < 0 && errno == EINTR) continue;
+        else return -1;
+    }
+    return 0;
+}
+
+static int create_temporary(int directory, char name[96], char *error,
+                            size_t error_size) {
+    for (unsigned attempt = 0; attempt < 16U; attempt++) {
+        unsigned char nonce[12];
+        if (random_bytes(nonce, sizeof(nonce)) != 0) break;
+        char hex[sizeof(nonce) * 2U + 1U];
+        for (size_t i = 0; i < sizeof(nonce); i++)
+            (void)snprintf(hex + i * 2U, 3U, "%02x", nonce[i]);
+        hex[sizeof(nonce) * 2U] = '\0';
+        int length = snprintf(name, 96, ".synapse-editor-%ld-%s.tmp",
+                              (long)getpid(), hex);
+        if (length < 0 || length >= 96) break;
+        int file = openat(directory, name,
+                          O_RDWR | O_CREAT | O_EXCL | O_CLOEXEC | O_NOFOLLOW,
+                          0600);
+        if (file >= 0) return file;
+        if (errno != EEXIST) break;
+    }
+    set_error(error, error_size, "cannot create private atomic-write temporary");
+    return -1;
+}
+
+static int write_all(int file, const unsigned char *data, size_t size) {
+    size_t offset = 0;
+    while (offset < size) {
+        ssize_t count = write(file, data + offset, size - offset);
+        if (count > 0) offset += (size_t)count;
+        else if (count < 0 && errno == EINTR) continue;
+        else return -1;
+    }
+    return 0;
+}
+
+static int exchange_names(int directory, const char *left, const char *right) {
+#ifdef SYS_renameat2
+    return (int)syscall(SYS_renameat2, directory, left, directory, right,
+                        RENAME_EXCHANGE);
+#else
+    (void)directory; (void)left; (void)right;
+    errno = ENOSYS;
+    return -1;
+#endif
+}
+
+static int exchanged_original_matches(const se_document *document,
+                                       const char *temporary) {
+    int file = openat(document->directory_fd, temporary,
+                      O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
+    if (file < 0) return 0;
+    struct stat status;
+    unsigned char *data = NULL;
+    size_t size = 0;
+    char error[64] = {0};
+    int valid = fstat(file, &status) == 0
+                && status.st_dev == document->base_device
+                && status.st_ino == document->base_inode
+                && read_fd_all(file, &status, SE_DOCUMENT_LIMIT,
+                               &data, &size, error, sizeof(error)) == 0;
+    char hash[SE_HASH_HEX_SIZE];
+    valid = valid && se_sha256(data, size, hash) == 0
+            && size == document->base_size
+            && strcmp(hash, document->base_sha256) == 0;
+    free(data); close(file);
+    return valid;
+}
+
+static int64_t monotonic_ms(void) {
+    struct timespec value;
+    if (clock_gettime(CLOCK_MONOTONIC, &value) != 0) return -1;
+    return (int64_t)value.tv_sec * 1000 + value.tv_nsec / 1000000;
+}
+
+static int document_conflict_state(se_document *document, int *changed,
+                                   char *error, size_t error_size) {
+    int source = -1;
+    struct stat status;
+    char detail[256] = {0};
+    int result = verify_current(document, &source, &status,
+                                detail, sizeof(detail));
+    if (source >= 0) close(source);
+    if (result == SE_SAVE_OK) {
+        *changed = 0;
+        return 0;
+    }
+    if (result == SE_SAVE_CONFLICT) {
+        *changed = 1;
+        return 0;
+    }
+    set_error(error, error_size, "%s",
+              detail[0] ? detail : "cannot verify watched source");
+    return -1;
+}
+
+int se_document_watch(se_document *document, int timeout_ms, int *changed,
+                      char *error, size_t error_size) {
+    if (!document || !document->data || document->directory_fd < 0 || !changed
+        || timeout_ms < 0 || timeout_ms > SE_WATCH_TIMEOUT_MAX_MS) {
+        set_error(error, error_size, "watch request is invalid or exceeds 30 seconds");
+        return -1;
+    }
+    *changed = 0;
+    int watcher = inotify_init1(IN_NONBLOCK | IN_CLOEXEC);
+    if (watcher < 0) {
+        set_error(error, error_size, "cannot initialize bounded source watcher");
+        return -1;
+    }
+    char descriptor_path[64];
+    int length = snprintf(descriptor_path, sizeof(descriptor_path),
+                          "/proc/self/fd/%d", document->directory_fd);
+    uint32_t mask = IN_CLOSE_WRITE | IN_MOVED_TO | IN_MOVED_FROM | IN_DELETE
+                    | IN_CREATE | IN_ATTRIB | IN_DELETE_SELF | IN_MOVE_SELF;
+    int watch = length < 0 || (size_t)length >= sizeof(descriptor_path)
+                ? -1 : inotify_add_watch(watcher, descriptor_path, mask);
+    if (watch < 0) {
+        close(watcher);
+        set_error(error, error_size, "cannot watch source parent directory");
+        return -1;
+    }
+    int initial_state = document_conflict_state(document, changed,
+                                                error, error_size);
+    if (initial_state != 0 || *changed || timeout_ms == 0) {
+        inotify_rm_watch(watcher, watch);
+        close(watcher);
+        return initial_state != 0 ? -1 : 0;
+    }
+    int64_t started = monotonic_ms();
+    if (started < 0) {
+        inotify_rm_watch(watcher, watch); close(watcher);
+        set_error(error, error_size, "cannot read monotonic watcher clock");
+        return -1;
+    }
+    union {
+        max_align_t alignment;
+        unsigned char bytes[16U * 1024U];
+    } events;
+    for (;;) {
+        int64_t now = monotonic_ms();
+        if (now < 0) {
+            set_error(error, error_size, "cannot read monotonic watcher clock");
+            break;
+        }
+        int64_t elapsed = now - started;
+        if (elapsed >= timeout_ms) {
+            inotify_rm_watch(watcher, watch); close(watcher);
+            return 0;
+        }
+        int remaining = timeout_ms - (int)elapsed;
+        struct pollfd descriptor = {.fd = watcher, .events = POLLIN};
+        int ready;
+        do ready = poll(&descriptor, 1, remaining); while (ready < 0 && errno == EINTR);
+        if (ready == 0) {
+            inotify_rm_watch(watcher, watch); close(watcher);
+            return 0;
+        }
+        if (ready < 0 || (descriptor.revents & (POLLERR | POLLHUP | POLLNVAL))) {
+            set_error(error, error_size, "source watcher failed while waiting");
+            break;
+        }
+        ssize_t count;
+        do count = read(watcher, events.bytes, sizeof(events.bytes));
+        while (count < 0 && errno == EINTR);
+        if (count < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) continue;
+        if (count <= 0) {
+            set_error(error, error_size, "source watcher returned invalid event data");
+            break;
+        }
+        size_t offset = 0;
+        int overflow = 0;
+        while (offset + sizeof(struct inotify_event) <= (size_t)count) {
+            const struct inotify_event *event =
+                (const struct inotify_event *)(const void *)(events.bytes + offset);
+            size_t event_size = sizeof(*event) + event->len;
+            if (event_size > (size_t)count - offset) { overflow = 1; break; }
+            if (event->mask & (IN_Q_OVERFLOW | IN_IGNORED
+                               | IN_DELETE_SELF | IN_MOVE_SELF)) overflow = 1;
+            offset += event_size;
+        }
+        if (overflow) {
+            *changed = 1;
+            inotify_rm_watch(watcher, watch); close(watcher);
+            return 0;
+        }
+        if (document_conflict_state(document, changed, error, error_size) != 0)
+            break;
+        if (*changed) {
+            inotify_rm_watch(watcher, watch); close(watcher);
+            return 0;
+        }
+    }
+    inotify_rm_watch(watcher, watch);
+    close(watcher);
+    return -1;
+}
+
+int se_document_save(se_document *document, int *wrote,
+                     char *error, size_t error_size) {
+    if (!document || !document->data || document->directory_fd < 0
+        || !document->name || !wrote) {
+        set_error(error, error_size, "editor document is not open");
+        return SE_SAVE_ERROR;
+    }
+    *wrote = 0;
+    int source = -1;
+    struct stat source_status;
+    int verified = verify_current(document, &source, &source_status,
+                                  error, error_size);
+    if (verified != SE_SAVE_OK) return verified;
+    if (!se_document_changed(document)) {
+        close(source);
+        return SE_SAVE_OK;
+    }
+    char temporary[96] = {0};
+    int temporary_file = create_temporary(document->directory_fd, temporary,
+                                          error, error_size);
+    if (temporary_file < 0) { close(source); return SE_SAVE_ERROR; }
+    int prepare_error = 0;
+    errno = 0;
+    if (write_all(temporary_file, document->data, document->size) != 0)
+        prepare_error = errno ? errno : EIO;
+    errno = 0;
+    if (!prepare_error
+        && fchmod(temporary_file, source_status.st_mode & 0777) != 0)
+        prepare_error = errno ? errno : EIO;
+    errno = 0;
+    if (!prepare_error
+        && copy_xattrs(source, temporary_file, error, error_size) != 0)
+        prepare_error = errno ? errno : EIO;
+    errno = 0;
+    if (!prepare_error && fsync(temporary_file) != 0)
+        prepare_error = errno ? errno : EIO;
+    (void)close(source);
+    errno = 0;
+    if (close(temporary_file) != 0 && !prepare_error)
+        prepare_error = errno ? errno : EIO;
+    if (prepare_error) {
+        (void)unlinkat(document->directory_fd, temporary, 0);
+        errno = prepare_error;
+        if (!error || error_size == 0 || !error[0])
+            set_error(error, error_size, "cannot prepare atomic write");
+        return SE_SAVE_ERROR;
+    }
+    int second_source = -1;
+    struct stat second_status;
+    verified = verify_current(document, &second_source, &second_status,
+                              error, error_size);
+    if (second_source >= 0) close(second_source);
+    if (verified != SE_SAVE_OK) {
+        unlinkat(document->directory_fd, temporary, 0);
+        return verified;
+    }
+    if (exchange_names(document->directory_fd, temporary, document->name) != 0) {
+        int saved = errno;
+        unlinkat(document->directory_fd, temporary, 0);
+        errno = saved;
+        set_error(error, error_size,
+                  "atomic exchange is unavailable; source was not replaced");
+        return SE_SAVE_ERROR;
+    }
+    if (!exchanged_original_matches(document, temporary)) {
+        if (exchange_names(document->directory_fd, temporary, document->name) == 0) {
+            (void)unlinkat(document->directory_fd, temporary, 0);
+            (void)fsync(document->directory_fd);
+            set_error(error, error_size,
+                      "conflict: source changed during atomic exchange");
+            return SE_SAVE_CONFLICT;
+        }
+        set_error(error, error_size,
+                  "atomic conflict rollback failed; original remains at temporary name");
+        return SE_SAVE_ERROR;
+    }
+    if (unlinkat(document->directory_fd, temporary, 0) != 0
+        || fsync(document->directory_fd) != 0) {
+        set_error(error, error_size, "atomic write committed but directory sync failed");
+        return SE_SAVE_ERROR;
+    }
+    struct stat published;
+    if (fstatat(document->directory_fd, document->name, &published,
+                AT_SYMLINK_NOFOLLOW) != 0 || !S_ISREG(published.st_mode)
+        || published.st_uid != geteuid() || published.st_nlink != 1
+        || se_document_sha256(document, document->base_sha256) != 0) {
+        set_error(error, error_size, "cannot verify published source identity");
+        return SE_SAVE_ERROR;
+    }
+    document->base_size = document->size;
+    document->base_device = published.st_dev;
+    document->base_inode = published.st_ino;
+    *wrote = 1;
+    return SE_SAVE_OK;
+}

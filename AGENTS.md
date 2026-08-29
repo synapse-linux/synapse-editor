@@ -11,7 +11,8 @@
 - Preserve POSIX permissions and bounded extended attributes. Never shell-evaluate
   paths, plan text, metadata or commands.
 - Keep history, source, plan, JSON output, operation count and temporary files
-  bounded. Failed or conflicting writes must leave no temporary artifact.
+  bounded. Clean failed/conflicting temporaries after successful rollback; if a
+  rollback itself fails, preserve the only surviving original as a recovery file.
 - Markdown parsing and semantic transformations belong to Synapse Doc. This
   component edits raw source ranges and must not normalize Markdown.
 - Human CLI output is deterministic `en_US`; JSON identifiers are locale-neutral.
