@@ -26,6 +26,15 @@ bounded current buffer + inverse history
                 │ verify exchanged original or roll back
                 ▼
              new source
+
+vault + relative .md ID + verified initial UTF-8 file
+        │ preview: validate destination absence
+        └── explicit --write
+                │ private same-parent mode-0600 temporary
+                │ file sync + RENAME_NOREPLACE + identity/hash verification
+                │ directory sync
+                ▼
+        synapse.editor.create/v1
 ```
 
 ## Lossless editing boundary
@@ -65,6 +74,17 @@ its device, inode and SHA-256 are verified. A race discovered after exchange is
 exchanged back; only a verified publication removes the old source and syncs the
 directory. There is deliberately no weaker rename fallback when atomic exchange
 is unavailable.
+
+Exclusive creation starts from a separately verified initial-content file and a
+safe descriptor-relative `.md` ID. Hidden path components are rejected so create
+cannot publish into ignored metadata such as `.obsidian`. Its existing parent is
+opened beneath the owned vault without following symlinks. Preview proves only the current bounded
+preconditions. Explicit publication uses a private mode-`0600` temporary and
+`RENAME_NOREPLACE`; it cannot overwrite a regular file, symlink or any other
+entry. The parent descriptor is rebound to the configured vault-relative path
+before publication and again before success, so a moved parent causes rollback
+rather than publication under a stale location. The published inode, content
+size and hash are checked before syncing the parent and emitting `created=true`.
 
 ## Watch boundary
 

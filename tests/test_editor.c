@@ -199,6 +199,92 @@ int main(void) {
     assert(se_document_open(&rejected, path, error, sizeof(error)) != 0);
     se_document_free(&rejected);
 
+    static const unsigned char created_content[] =
+        "# Created 🚀\n\nUnknown [[future|syntax]].\n";
+    se_create_result creation;
+    memset(error, 0, sizeof(error));
+    assert(se_note_create(root, "Created note.md", created_content,
+                          sizeof(created_content) - 1U, 0, &creation,
+                          error, sizeof(error)) == SE_SAVE_OK);
+    assert(creation.created == 0 && creation.mode == 0600
+           && creation.source_bytes == sizeof(created_content) - 1U);
+    char created_path[SE_PATH_LIMIT + 1U];
+    assert(snprintf(created_path, sizeof(created_path), "%s/Created note.md", root) > 0);
+    assert(access(created_path, F_OK) != 0 && errno == ENOENT);
+    se_create_result_free(&creation);
+
+    assert(se_note_create(root, "Created note.md", created_content,
+                          sizeof(created_content) - 1U, 1, &creation,
+                          error, sizeof(error)) == SE_SAVE_OK);
+    assert(creation.created == 1 && creation.mode == 0600);
+    published = read_file(created_path, &published_size);
+    assert(published_size == sizeof(created_content) - 1U
+           && memcmp(published, created_content, published_size) == 0);
+    free(published);
+    assert(stat(created_path, &published_status) == 0
+           && (published_status.st_mode & 0777) == 0600
+           && published_status.st_nlink == 1);
+    se_create_result_free(&creation);
+    assert_no_temporaries(root);
+
+    assert(se_note_create(root, "Created note.md", (const unsigned char *)"changed\n",
+                          8U, 1, &creation, error, sizeof(error))
+           == SE_SAVE_CONFLICT);
+    se_create_result_free(&creation);
+    published = read_file(created_path, &published_size);
+    assert(published_size == sizeof(created_content) - 1U
+           && memcmp(published, created_content, published_size) == 0);
+    free(published);
+    assert_no_temporaries(root);
+
+    assert(mkdir(directory, 0700) == 0);
+    assert(se_note_create(root, "sub/Empty.md", NULL, 0, 1, &creation,
+                          error, sizeof(error)) == SE_SAVE_OK);
+    se_create_result_free(&creation);
+    assert(snprintf(nested_path, sizeof(nested_path), "%s/Empty.md", directory) > 0);
+    assert(stat(nested_path, &published_status) == 0
+           && published_status.st_size == 0
+           && (published_status.st_mode & 0777) == 0600);
+    assert(unlink(nested_path) == 0);
+    assert(rmdir(directory) == 0);
+
+    assert(mkdir(directory, 0700) == 0);
+    assert(symlink("sub", directory_link) == 0);
+    assert(se_note_create(root, "sub-link/Escape.md", created_content,
+                          sizeof(created_content) - 1U, 1, &creation,
+                          error, sizeof(error)) == SE_SAVE_ERROR);
+    se_create_result_free(&creation);
+    assert(unlink(directory_link) == 0);
+    assert(rmdir(directory) == 0);
+
+    assert(mkdir(directory, 0700) == 0);
+    assert(chmod(directory, 0777) == 0);
+    assert(se_note_create(root, "sub/Public.md", created_content,
+                          sizeof(created_content) - 1U, 1, &creation,
+                          error, sizeof(error)) == SE_SAVE_ERROR);
+    se_create_result_free(&creation);
+    assert(chmod(directory, 0700) == 0);
+    assert(rmdir(directory) == 0);
+
+    const char *invalid_ids[] = {"/absolute.md", "../escape.md", "a//b.md",
+                                 "missing-extension", "./dot.md", ".hidden.md",
+                                 "trail.md/"};
+    for (size_t i = 0; i < sizeof(invalid_ids) / sizeof(invalid_ids[0]); i++) {
+        assert(se_note_create(root, invalid_ids[i], created_content,
+                              sizeof(created_content) - 1U, 1, &creation,
+                              error, sizeof(error)) == SE_SAVE_ERROR);
+        se_create_result_free(&creation);
+    }
+    assert(se_note_create(root, "Invalid.md", invalid_utf8,
+                          sizeof(invalid_utf8), 1, &creation,
+                          error, sizeof(error)) == SE_SAVE_ERROR);
+    se_create_result_free(&creation);
+    assert(se_note_create(root, "Nul.md", embedded_nul,
+                          sizeof(embedded_nul), 1, &creation,
+                          error, sizeof(error)) == SE_SAVE_ERROR);
+    se_create_result_free(&creation);
+
+    assert(unlink(created_path) == 0);
     assert(unlink(path) == 0);
     assert(rmdir(root) == 0);
     puts("synapse-editor unit tests: PASS");

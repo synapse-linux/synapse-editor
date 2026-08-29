@@ -212,6 +212,27 @@ char *se_watch_json(const char *base_sha256, int timeout_ms, int changed,
     return serialize(root, size_out);
 }
 
+char *se_create_json(const se_create_result *result, size_t *size_out) {
+    if (!result || !result->note_id || !valid_sha256(result->source_sha256)
+        || result->source_bytes > SE_DOCUMENT_LIMIT || result->mode != 0600
+        || (result->created != 0 && result->created != 1)) return NULL;
+    json_object *root = json_object_new_object();
+    if (!root) return NULL;
+    json_object_object_add(root, "schema",
+                           json_object_new_string("synapse.editor.create/v1"));
+    json_object_object_add(root, "noteId",
+                           json_object_new_string(result->note_id));
+    json_object_object_add(root, "sourceSha256",
+                           json_object_new_string(result->source_sha256));
+    json_object_object_add(root, "sourceBytes",
+                           json_object_new_int64((int64_t)result->source_bytes));
+    json_object_object_add(root, "mode",
+                           json_object_new_int((int)result->mode));
+    json_object_object_add(root, "created",
+                           json_object_new_boolean(result->created));
+    return serialize(root, size_out);
+}
+
 char *se_result_json(const se_document *document, const se_plan_stats *stats,
                      int wrote, size_t *size_out) {
     if (!document || !document->data || !stats) return NULL;

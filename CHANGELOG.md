@@ -1,6 +1,19 @@
 # Changelog
 
-## Unreleased — 0.1.0-alpha.1
+## Unreleased — 0.1.0-alpha.2
+
+- Add dry-run-by-default `synapse.editor.create/v1` for safe vault-relative note
+  creation from separately verified initial UTF-8 content.
+- Publish new mode-`0600` notes through private same-parent temporaries and
+  `renameat2(RENAME_NOREPLACE)` without overwriting existing entries.
+- Verify parent path binding, created inode, size, content hash and directory
+  durability before a successful receipt; return typed conflicts to concurrent
+  creators or moved-parent races.
+- Reject absolute, traversing or hidden IDs, missing or symlinked parents, unsafe
+  directory permissions, invalid content and existing regular/symlink/hardlink
+  targets.
+
+## 0.1.0-alpha.1
 
 - Add bounded lossless UTF-8 document loading and exact source receipts.
 - Add exact-major replace/undo/redo plans with half-open byte ranges.

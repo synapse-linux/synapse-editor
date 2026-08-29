@@ -13,11 +13,13 @@ static void usage(FILE *output) {
     fputs("Usage:\n"
           "  synapse-editor inspect FILE [--format text|json]\n"
           "  synapse-editor apply FILE --plan PLAN [--write] [--format text|json]\n"
+          "  synapse-editor create VAULT NOTE_ID --content-file FILE [--write]\n"
+          "                              [--format text|json]\n"
           "  synapse-editor watch FILE --base-sha256 HASH [--timeout-ms 0..30000]\n"
           "                            [--format text|json]\n"
           "\n"
-          "Lossless bounded UTF-8 source editing. Apply previews by default;\n"
-          "source mutation requires --write and a matching base SHA-256.\n",
+          "Lossless bounded UTF-8 source editing. Apply and create preview by\n"
+          "default; source mutation requires --write and verified authority.\n",
           output);
 }
 
@@ -60,6 +62,63 @@ static int command_inspect(int argc, char **argv) {
                document.size, document.base_sha256);
     }
     se_document_free(&document);
+    return 0;
+}
+
+static int command_create(int argc, char **argv) {
+    if (argc < 6) return 2;
+    output_format format = OUTPUT_TEXT;
+    const char *content_path = NULL;
+    int write_source = 0;
+    int format_seen = 0;
+    for (int i = 4; i < argc; i++) {
+        if (strcmp(argv[i], "--content-file") == 0 && i + 1 < argc
+            && !content_path) {
+            content_path = argv[++i];
+        } else if (strcmp(argv[i], "--write") == 0 && !write_source) {
+            write_source = 1;
+        } else if (strcmp(argv[i], "--format") == 0 && i + 1 < argc
+                   && !format_seen) {
+            if (parse_format(argv[++i], &format) != 0) return 2;
+            format_seen = 1;
+        } else return 2;
+    }
+    if (!content_path) return 2;
+    char error[512] = {0};
+    unsigned char *content = NULL;
+    size_t content_size = 0;
+    if (se_read_regular_path(content_path, SE_DOCUMENT_LIMIT,
+                             &content, &content_size,
+                             error, sizeof(error)) != 0) {
+        fprintf(stderr, "synapse-editor: %s\n",
+                error[0] ? error : "cannot read initial note content");
+        free(content);
+        return 1;
+    }
+    se_create_result result;
+    int created = se_note_create(argv[2], argv[3], content, content_size,
+                                 write_source, &result, error, sizeof(error));
+    free(content);
+    if (created != SE_SAVE_OK) {
+        fprintf(stderr, "synapse-editor: %s\n",
+                error[0] ? error : "cannot create note");
+        se_create_result_free(&result);
+        return created == SE_SAVE_CONFLICT ? 3 : 1;
+    }
+    if (format == OUTPUT_JSON) {
+        size_t size = 0;
+        char *json = se_create_json(&result, &size);
+        if (!json) {
+            se_create_result_free(&result);
+            return 1;
+        }
+        write_json(json, size);
+    } else {
+        printf("Editor create: %s, %zu bytes, created %s, mode %04o\n",
+               result.note_id, result.source_bytes,
+               result.created ? "yes" : "no", (unsigned)result.mode);
+    }
+    se_create_result_free(&result);
     return 0;
 }
 
@@ -200,6 +259,8 @@ int main(int argc, char **argv) {
         result = command_inspect(argc, argv);
     else if (argc >= 2 && strcmp(argv[1], "apply") == 0)
         result = command_apply(argc, argv);
+    else if (argc >= 2 && strcmp(argv[1], "create") == 0)
+        result = command_create(argc, argv);
     else if (argc >= 2 && strcmp(argv[1], "watch") == 0)
         result = command_watch(argc, argv);
     if (result == 2) usage(stderr);

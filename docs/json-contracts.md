@@ -43,6 +43,29 @@ false.
 A plan/base or save-time conflict exits with status 3 and does not emit a success
 contract. Usage errors exit 2; other contract, bound and I/O failures exit 1.
 
+## `synapse.editor.create/v1`
+
+`create VAULT NOTE_ID --content-file FILE` validates a proposed exclusive note
+creation without mutation. `--write` requests publication. The result contains
+exactly:
+
+- `schema`: exact value `synapse.editor.create/v1`;
+- `noteId`: the exact validated vault-relative `.md` identity;
+- `sourceSha256`: lowercase SHA-256 of the exact initial bytes;
+- `sourceBytes`: initial byte count, at most 16 MiB;
+- `mode`: integer `384` (`0600`);
+- `created`: `false` for a successful preview and `true` only after verified
+  exclusive publication and directory sync.
+
+The note parent must already exist under the descriptor-opened vault. Every note
+component is bounded non-control UTF-8, may not be empty, `.` or `..`, and may
+not start with `.`. Absolute IDs and symlinked, foreign-owned or
+group/world-writable parents are
+rejected. The content file follows the same owned one-link regular-file rules as
+other Editor inputs. Existing destinations, including symlinks and hardlinks,
+exit with status 3 and remain untouched. Concurrent creators have exactly one
+success through `renameat2(RENAME_NOREPLACE)`.
+
 ## `synapse.editor.watch/v1`
 
 Successful bounded watcher result containing exactly:

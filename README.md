@@ -9,6 +9,8 @@ explicit replacement ranges.
 synapse-editor inspect Note.md --format json
 synapse-editor apply Note.md --plan edit.json --format json
 synapse-editor apply Note.md --plan edit.json --write --format json
+synapse-editor create /path/to/vault 'New note.md' --content-file initial.md --format json
+synapse-editor create /path/to/vault 'New note.md' --content-file initial.md --write --format json
 synapse-editor watch Note.md --base-sha256 HASH --timeout-ms 1000 --format json
 ```
 
@@ -16,6 +18,11 @@ synapse-editor watch Note.md --base-sha256 HASH --timeout-ms 1000 --format json
 SHA-256 it was authored against. A stale plan exits as a conflict before any
 mutation. Undo and redo are real bounded history operations in the same session,
 not reconstructed Markdown transformations.
+
+`create` is also a preview unless `--write` is present. It accepts a safe
+vault-relative `.md` identity whose parent already exists, reads the initial
+bytes from a separately verified owned regular file, and publishes with
+`renameat2(RENAME_NOREPLACE)`. It never replaces an existing path.
 
 ## Plan example
 
@@ -54,9 +61,14 @@ Unchanged final content is verified but not rewritten, avoiding inode churn.
 The `watch` command uses bounded inotify waits plus the same identity/hash check;
 unrelated directory events do not become false document conflicts.
 
+New notes use a private same-parent temporary, mode `0600`, file and directory
+sync, and an exclusive atomic rename. A concurrent creator has exactly one
+winner; every loser receives a typed conflict. The target identity, exact bytes
+and SHA-256 are verified before a success receipt is emitted.
+
 ## Safe profile
 
-- Source document: at most 16 MiB of valid non-NUL UTF-8.
+- Source document or initial create content: at most 16 MiB of valid non-NUL UTF-8.
 - Plan: at most 8 MiB and 4,096 exact operations.
 - Combined undo/redo payload: at most 64 MiB.
 - JSON output: at most 64 MiB.
@@ -65,7 +77,9 @@ unrelated directory events do not become false document conflicts.
 - Maximum path depth: 64; path length: 4,096 bytes.
 - Source and plan must be current-user-owned regular files with one hard link.
 - The immediate parent must be current-user-owned and not group/world writable.
-- Source files, plan files and parent path components may not be symlinks.
+- Source, plan and create-content files and parent path components may not be symlinks.
+- Create IDs are relative `.md` paths with at most 64 non-hidden components; the parent must exist.
+- New notes are private mode `0600` and never replace any existing directory entry.
 - Human output is deterministic `en_US`; JSON is locale-neutral.
 
 ## Boundary
@@ -77,4 +91,4 @@ conflict detection, watching and atomic publication.
 
 Only synthetic copies were written during qualification. GUI integration,
 long-lived multi-document sessions, formatting commands, collaborative merging,
-packaging and Synapse OS composition remain later gates.
+rename, attachment import, packaging and Synapse OS composition remain later gates.

@@ -40,6 +40,175 @@ static int safe_component(const char *value) {
     return strcmp(value, ".") != 0 && strcmp(value, "..") != 0;
 }
 
+static int owned_safe_directory(int directory) {
+    struct stat status;
+    return fstat(directory, &status) == 0 && S_ISDIR(status.st_mode)
+           && status.st_uid == geteuid() && (status.st_mode & 0022) == 0;
+}
+
+static int markdown_note_id(const char *value) {
+    size_t size = value ? strlen(value) : 0;
+    if (size < 4U || value[0] == '/' || value[size - 1U] == '/'
+        || size > SE_PATH_LIMIT
+        || !se_utf8_valid((const unsigned char *)value, size)) return 0;
+    unsigned depth = 0;
+    const char *component = value;
+    for (const char *cursor = value;; cursor++) {
+        if (*cursor != '/' && *cursor != '\0') continue;
+        size_t component_size = (size_t)(cursor - component);
+        if (component_size == 0 || component_size > SE_PATH_LIMIT
+            || ++depth > SE_MAX_PATH_DEPTH) return 0;
+        char *copy = malloc(component_size + 1U);
+        if (!copy) return 0;
+        memcpy(copy, component, component_size);
+        copy[component_size] = '\0';
+        int valid = copy[0] != '.' && safe_component(copy);
+        free(copy);
+        if (!valid) return 0;
+        if (*cursor == '\0') break;
+        component = cursor + 1U;
+    }
+    const unsigned char m = (unsigned char)value[size - 2U];
+    const unsigned char d = (unsigned char)value[size - 1U];
+    return value[size - 3U] == '.' && (m == 'm' || m == 'M')
+           && (d == 'd' || d == 'D');
+}
+
+static int open_directory_path(const char *path, int *directory_out,
+                               char *error, size_t error_size) {
+    if (!path || !path[0] || strlen(path) > SE_PATH_LIMIT
+        || !se_utf8_valid((const unsigned char *)path, strlen(path))) {
+        set_error(error, error_size,
+                  "vault path is missing, invalid or exceeds bound");
+        return -1;
+    }
+    char *copy = strdup(path);
+    if (!copy) {
+        set_error(error, error_size, "cannot allocate bounded vault path");
+        return -1;
+    }
+    int directory = open(path[0] == '/' ? "/" : ".",
+                         O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW);
+    if (directory < 0) {
+        free(copy);
+        set_error(error, error_size, "cannot open vault path origin");
+        return -1;
+    }
+    unsigned depth = 0;
+    char *save = NULL;
+    for (char *component = strtok_r(copy, "/", &save); component;
+         component = strtok_r(NULL, "/", &save)) {
+        if (strcmp(component, ".") == 0) continue;
+        if (!safe_component(component) || ++depth > SE_MAX_PATH_DEPTH) {
+            close(directory); free(copy);
+            set_error(error, error_size,
+                      "vault path contains an unsafe component or exceeds depth bound");
+            return -1;
+        }
+        int child = openat(directory, component,
+                           O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW);
+        if (child < 0) {
+            close(directory); free(copy);
+            set_error(error, error_size,
+                      "cannot open non-symlink vault path component");
+            return -1;
+        }
+        close(directory);
+        directory = child;
+    }
+    free(copy);
+    if (!owned_safe_directory(directory)) {
+        close(directory);
+        set_error(error, error_size,
+                  "vault directory must be owned and not group/world writable");
+        return -1;
+    }
+    *directory_out = directory;
+    return 0;
+}
+
+static int open_note_parent(int vault, const char *note_id,
+                            int *directory_out, char **name_out,
+                            char *error, size_t error_size) {
+    if (!markdown_note_id(note_id)) {
+        set_error(error, error_size,
+                  "note ID must be a safe relative Markdown path");
+        return -1;
+    }
+    char *path = strdup(note_id);
+    if (!path) {
+        set_error(error, error_size, "cannot allocate bounded note ID");
+        return -1;
+    }
+    char *slash = strrchr(path, '/');
+    char *name = strdup(slash ? slash + 1U : path);
+    if (!name) {
+        free(path);
+        set_error(error, error_size, "cannot allocate bounded note name");
+        return -1;
+    }
+    if (slash) *slash = '\0';
+    int directory = fcntl(vault, F_DUPFD_CLOEXEC, 3);
+    if (directory < 0) {
+        free(path); free(name);
+        set_error(error, error_size, "cannot duplicate vault descriptor");
+        return -1;
+    }
+    if (slash) {
+        char *save = NULL;
+        for (char *component = strtok_r(path, "/", &save); component;
+             component = strtok_r(NULL, "/", &save)) {
+            int child = openat(directory, component,
+                               O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW);
+            if (child < 0 || !owned_safe_directory(child)) {
+                if (child >= 0) close(child);
+                close(directory); free(path); free(name);
+                set_error(error, error_size,
+                          "note parent must exist, be owned and contain no symlink");
+                return -1;
+            }
+            close(directory);
+            directory = child;
+        }
+    }
+    free(path);
+    if (!owned_safe_directory(directory)) {
+        close(directory); free(name);
+        set_error(error, error_size,
+                  "note parent must be owned and not group/world writable");
+        return -1;
+    }
+    *directory_out = directory;
+    *name_out = name;
+    return 0;
+}
+
+static int note_parent_matches_path(const char *vault_path,
+                                    const char *note_id, int expected) {
+    int vault = -1;
+    int observed = -1;
+    char *name = NULL;
+    char ignored[64] = {0};
+    if (open_directory_path(vault_path, &vault, ignored, sizeof(ignored)) != 0
+        || open_note_parent(vault, note_id, &observed, &name,
+                            ignored, sizeof(ignored)) != 0) {
+        if (vault >= 0) close(vault);
+        if (observed >= 0) close(observed);
+        free(name);
+        return 0;
+    }
+    struct stat expected_status;
+    struct stat observed_status;
+    int matches = fstat(expected, &expected_status) == 0
+                  && fstat(observed, &observed_status) == 0
+                  && expected_status.st_dev == observed_status.st_dev
+                  && expected_status.st_ino == observed_status.st_ino;
+    close(observed);
+    close(vault);
+    free(name);
+    return matches;
+}
+
 static int open_parent(const char *path, int *directory_out, char **name_out,
                        char *error, size_t error_size) {
     if (!path || !path[0] || strlen(path) > SE_PATH_LIMIT
@@ -266,9 +435,7 @@ fail:
 }
 
 static int safe_directory_fd(int directory) {
-    struct stat status;
-    return fstat(directory, &status) == 0 && S_ISDIR(status.st_mode)
-           && status.st_uid == geteuid() && (status.st_mode & 0022) == 0;
+    return owned_safe_directory(directory);
 }
 
 static int verify_current(const se_document *document, int *file_out,
@@ -421,6 +588,18 @@ static int exchange_names(int directory, const char *left, const char *right) {
                         RENAME_EXCHANGE);
 #else
     (void)directory; (void)left; (void)right;
+    errno = ENOSYS;
+    return -1;
+#endif
+}
+
+static int publish_new_name(int directory, const char *temporary,
+                            const char *target) {
+#ifdef SYS_renameat2
+    return (int)syscall(SYS_renameat2, directory, temporary,
+                        directory, target, RENAME_NOREPLACE);
+#else
+    (void)directory; (void)temporary; (void)target;
     errno = ENOSYS;
     return -1;
 #endif
@@ -669,5 +848,201 @@ int se_document_save(se_document *document, int *wrote,
     document->base_device = published.st_dev;
     document->base_inode = published.st_ino;
     *wrote = 1;
+    return SE_SAVE_OK;
+}
+
+void se_create_result_free(se_create_result *result) {
+    if (!result) return;
+    free(result->note_id);
+    memset(result, 0, sizeof(*result));
+}
+
+static int remove_created_inode(int directory, const char *name,
+                                const struct stat *created) {
+    struct stat current;
+    if (fstatat(directory, name, &current, AT_SYMLINK_NOFOLLOW) != 0
+        || current.st_dev != created->st_dev || current.st_ino != created->st_ino)
+        return -1;
+    if (unlinkat(directory, name, 0) != 0) return -1;
+    return fsync(directory);
+}
+
+static int verify_created_note(int directory, const char *name,
+                               const struct stat *created,
+                               const char *expected_hash, size_t expected_size,
+                               char *error, size_t error_size) {
+    int file = -1;
+    struct stat status;
+    unsigned char *data = NULL;
+    size_t size = 0;
+    if (open_regular_at(directory, name, SE_DOCUMENT_LIMIT, &file, &status,
+                        error, error_size) != 0
+        || status.st_dev != created->st_dev || status.st_ino != created->st_ino
+        || (status.st_mode & 0777) != 0600
+        || read_fd_all(file, &status, SE_DOCUMENT_LIMIT, &data, &size,
+                       error, error_size) != 0) {
+        if (file >= 0) close(file);
+        free(data);
+        set_error(error, error_size, "cannot verify exclusively created note");
+        return -1;
+    }
+    char hash[SE_HASH_HEX_SIZE];
+    int valid = size == expected_size && se_sha256(data, size, hash) == 0
+                && strcmp(hash, expected_hash) == 0;
+    free(data);
+    close(file);
+    if (!valid) {
+        set_error(error, error_size, "created note content verification failed");
+        return -1;
+    }
+    return 0;
+}
+
+int se_note_create(const char *vault_path, const char *note_id,
+                   const unsigned char *content, size_t content_size,
+                   int write_source, se_create_result *result,
+                   char *error, size_t error_size) {
+    if (!result || (!content && content_size) || content_size > SE_DOCUMENT_LIMIT
+        || (write_source != 0 && write_source != 1)) {
+        set_error(error, error_size, "create request is invalid or exceeds bound");
+        return SE_SAVE_ERROR;
+    }
+    memset(result, 0, sizeof(*result));
+    result->mode = 0600;
+    if (!se_utf8_valid(content, content_size)) {
+        set_error(error, error_size,
+                  "initial note content is not valid non-NUL UTF-8");
+        return SE_SAVE_ERROR;
+    }
+    if (!markdown_note_id(note_id)) {
+        set_error(error, error_size,
+                  "note ID must be a safe relative Markdown path");
+        return SE_SAVE_ERROR;
+    }
+    result->note_id = strdup(note_id);
+    if (!result->note_id
+        || se_sha256(content, content_size, result->source_sha256) != 0) {
+        se_create_result_free(result);
+        set_error(error, error_size, "cannot allocate or hash create request");
+        return SE_SAVE_ERROR;
+    }
+    result->source_bytes = content_size;
+
+    int vault = -1;
+    int directory = -1;
+    char *name = NULL;
+    if (open_directory_path(vault_path, &vault, error, error_size) != 0
+        || open_note_parent(vault, note_id, &directory, &name,
+                            error, error_size) != 0) {
+        if (vault >= 0) close(vault);
+        if (directory >= 0) close(directory);
+        free(name);
+        return SE_SAVE_ERROR;
+    }
+    close(vault);
+
+    struct stat existing;
+    if (fstatat(directory, name, &existing, AT_SYMLINK_NOFOLLOW) == 0) {
+        close(directory); free(name);
+        set_error(error, error_size, "conflict: note already exists");
+        return SE_SAVE_CONFLICT;
+    }
+    if (errno != ENOENT) {
+        close(directory); free(name);
+        set_error(error, error_size, "cannot verify exclusive note destination");
+        return SE_SAVE_ERROR;
+    }
+    if (!write_source) {
+        close(directory); free(name);
+        return SE_SAVE_OK;
+    }
+
+    char temporary[96] = {0};
+    int file = create_temporary(directory, temporary, error, error_size);
+    if (file < 0) {
+        close(directory); free(name);
+        return SE_SAVE_ERROR;
+    }
+    int prepare_error = 0;
+    errno = 0;
+    if (write_all(file, content, content_size) != 0)
+        prepare_error = errno ? errno : EIO;
+    errno = 0;
+    if (!prepare_error && fchmod(file, 0600) != 0)
+        prepare_error = errno ? errno : EIO;
+    errno = 0;
+    if (!prepare_error && fsync(file) != 0)
+        prepare_error = errno ? errno : EIO;
+    struct stat created;
+    if (!prepare_error && fstat(file, &created) != 0)
+        prepare_error = errno ? errno : EIO;
+    errno = 0;
+    if (close(file) != 0 && !prepare_error)
+        prepare_error = errno ? errno : EIO;
+    if (prepare_error) {
+        (void)unlinkat(directory, temporary, 0);
+        close(directory); free(name);
+        errno = prepare_error;
+        set_error(error, error_size, "cannot prepare exclusive note publication");
+        return SE_SAVE_ERROR;
+    }
+    if (!owned_safe_directory(directory)
+        || !note_parent_matches_path(vault_path, note_id, directory)) {
+        (void)unlinkat(directory, temporary, 0);
+        close(directory); free(name);
+        set_error(error, error_size,
+                  "conflict: note parent identity or permissions changed");
+        return SE_SAVE_CONFLICT;
+    }
+    if (publish_new_name(directory, temporary, name) != 0) {
+        int saved = errno;
+        (void)unlinkat(directory, temporary, 0);
+        close(directory); free(name);
+        if (saved == EEXIST) {
+            set_error(error, error_size, "conflict: note already exists");
+            return SE_SAVE_CONFLICT;
+        }
+        errno = saved;
+        set_error(error, error_size,
+                  "exclusive atomic create is unavailable; note was not published");
+        return SE_SAVE_ERROR;
+    }
+    if (verify_created_note(directory, name, &created, result->source_sha256,
+                            result->source_bytes, error, error_size) != 0) {
+        if (remove_created_inode(directory, name, &created) == 0)
+            set_error(error, error_size,
+                      "created note verification failed and was rolled back");
+        else
+            set_error(error, error_size,
+                      "created note verification failed; recovery may be required");
+        close(directory); free(name);
+        return SE_SAVE_ERROR;
+    }
+    if (!note_parent_matches_path(vault_path, note_id, directory)) {
+        int rolled_back = remove_created_inode(directory, name, &created);
+        close(directory); free(name);
+        set_error(error, error_size, rolled_back == 0
+                  ? "conflict: note parent moved; created note was rolled back"
+                  : "note parent moved after create; recovery may be required");
+        return rolled_back == 0 ? SE_SAVE_CONFLICT : SE_SAVE_ERROR;
+    }
+    if (fsync(directory) != 0) {
+        int rolled_back = remove_created_inode(directory, name, &created);
+        close(directory); free(name);
+        set_error(error, error_size, rolled_back == 0
+                  ? "directory sync failed and created note was rolled back"
+                  : "directory sync failed after create; recovery may be required");
+        return SE_SAVE_ERROR;
+    }
+    if (!note_parent_matches_path(vault_path, note_id, directory)) {
+        int rolled_back = remove_created_inode(directory, name, &created);
+        close(directory); free(name);
+        set_error(error, error_size, rolled_back == 0
+                  ? "conflict: note parent moved after sync and was rolled back"
+                  : "note parent moved after sync; recovery may be required");
+        return rolled_back == 0 ? SE_SAVE_CONFLICT : SE_SAVE_ERROR;
+    }
+    close(directory); free(name);
+    result->created = 1;
     return SE_SAVE_OK;
 }

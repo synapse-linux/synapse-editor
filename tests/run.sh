@@ -6,7 +6,7 @@ root=$(mktemp -d)
 trap 'rm -rf "$root"' EXIT
 chmod 0700 "$root"
 
-[[ $($binary --version) == 'synapse-editor 0.1.0-alpha.1' ]]
+[[ $($binary --version) == 'synapse-editor 0.1.0-alpha.2' ]]
 $binary --help | grep -Fq 'Lossless bounded UTF-8 source editing'
 
 source_file="$root/Knowledge Note.md"
@@ -229,6 +229,157 @@ assert values[2]['changed'] is True
 assert values[3]['changed'] is False and values[3]['timeoutMs']==200
 PY
 
+# Creation is dry-run by default, publishes only through explicit --write, and
+# returns a path-free exact receipt bound to the initial bytes.
+create_content="$root/create-content.md"
+printf '# Created 🚀\n\nUnknown [[future|syntax]].\n' >"$create_content"
+chmod 0600 "$create_content"
+$binary create "$root" 'Created note.md' --content-file "$create_content" \
+  --format json >"$root/create-preview.json"
+[[ ! -e "$root/Created note.md" ]]
+$binary create "$root" 'Created note.md' --content-file "$create_content" \
+  --write --format json >"$root/create-written.json"
+python - "$root" "$create_content" "$root/create-preview.json" \
+         "$root/create-written.json" <<'PY'
+import hashlib,json,os,stat,sys
+root,content,preview_path,written_path=sys.argv[1:]
+data=open(content,'rb').read()
+preview=json.load(open(preview_path)); written=json.load(open(written_path))
+expected={'schema','noteId','sourceSha256','sourceBytes','mode','created'}
+assert set(preview)==expected and set(written)==expected
+assert preview['schema']==written['schema']=='synapse.editor.create/v1'
+assert preview['noteId']==written['noteId']=='Created note.md'
+assert preview['sourceSha256']==written['sourceSha256']==hashlib.sha256(data).hexdigest()
+assert preview['sourceBytes']==written['sourceBytes']==len(data)
+assert preview['mode']==written['mode']==0o600
+assert preview['created'] is False and written['created'] is True
+created=os.path.join(root,'Created note.md')
+assert open(created,'rb').read()==data
+st=os.stat(created)
+assert stat.S_IMODE(st.st_mode)==0o600 and st.st_nlink==1
+assert os.path.realpath(root) not in open(written_path).read()
+PY
+! find "$root" -maxdepth 2 -name '.synapse-editor-*.tmp' | grep -q .
+
+# Existing destinations are typed conflicts and remain byte-identical.
+cp "$root/Created note.md" "$root/create-before.md"
+set +e
+$binary create "$root" 'Created note.md' --content-file "$source_file" --write \
+  >"$root/create-duplicate.out" 2>"$root/create-duplicate.err"
+create_duplicate_status=$?
+set -e
+[[ $create_duplicate_status == 3 ]]
+grep -Fq 'conflict: note already exists' "$root/create-duplicate.err"
+cmp "$root/Created note.md" "$root/create-before.md"
+ln -s 'Created note.md' "$root/Existing symlink.md"
+ln "$root/Created note.md" "$root/Existing hardlink.md"
+for target in 'Existing symlink.md' 'Existing hardlink.md'; do
+  set +e
+  $binary create "$root" "$target" --content-file "$source_file" --write \
+    >/dev/null 2>"$root/create-existing.err"
+  create_existing_status=$?
+  set -e
+  [[ $create_existing_status == 3 ]]
+done
+cmp "$root/Created note.md" "$root/create-before.md"
+rm "$root/Existing symlink.md" "$root/Existing hardlink.md"
+
+# Existing nested parents are supported, while missing, symlinked and unsafe
+# parents fail without publishing outside the vault.
+mkdir -m 0700 "$root/folder"
+$binary create "$root" 'folder/Nested.md' --content-file "$create_content" \
+  --write --format json >"$root/create-nested.json"
+cmp "$create_content" "$root/folder/Nested.md"
+ln -s folder "$root/folder-link"
+mkdir -m 0700 "$root/.obsidian"
+for note in '../escape.md' '/absolute.md' 'a//b.md' './dot.md' '.hidden.md' \
+            '.obsidian/Hidden.md' 'missing-extension' 'missing/Parent.md' \
+            'folder-link/Escape.md'; do
+  set +e
+  $binary create "$root" "$note" --content-file "$create_content" --write \
+    >/dev/null 2>"$root/create-invalid.err"
+  create_invalid_status=$?
+  set -e
+  [[ $create_invalid_status == 1 ]]
+done
+[[ ! -e "$root/escape.md" && ! -e /absolute.md \
+   && ! -e "$root/.hidden.md" && ! -e "$root/.obsidian/Hidden.md" ]]
+rmdir "$root/.obsidian"
+mkdir -m 0700 "$root/public-create"
+chmod 0777 "$root/public-create"
+if $binary create "$root" 'public-create/Public.md' \
+     --content-file "$create_content" --write >/dev/null 2>&1; then
+  echo 'created a note in a public parent' >&2; exit 1
+fi
+chmod 0700 "$root/public-create"
+rmdir "$root/public-create"
+rm "$root/folder-link"
+
+# Content authority must itself be an owned one-link regular file in a private
+# parent; symlink, hardlink, invalid UTF-8, NUL and oversized content fail.
+ln -s create-content.md "$root/content-link"
+if $binary create "$root" 'Symlink content.md' --content-file "$root/content-link" \
+   --write >/dev/null 2>&1; then
+  echo 'followed create content symlink' >&2; exit 1
+fi
+ln "$create_content" "$root/content-hardlink"
+if $binary create "$root" 'Hardlink content.md' --content-file "$create_content" \
+   --write >/dev/null 2>&1; then
+  echo 'accepted multiply linked create content' >&2; exit 1
+fi
+rm "$root/content-hardlink" "$root/content-link"
+printf '\303(' >"$root/create-invalid-utf8"
+printf 'a\0b' >"$root/create-nul"
+truncate -s $((16 * 1024 * 1024 + 1)) "$root/create-oversize"
+for content in "$root/create-invalid-utf8" "$root/create-nul" \
+               "$root/create-oversize"; do
+  if $binary create "$root" 'Invalid content.md' --content-file "$content" \
+     --write >/dev/null 2>&1; then
+    echo "accepted invalid create content: $content" >&2; exit 1
+  fi
+done
+[[ ! -e "$root/Invalid content.md" ]]
+
+# Shell-looking IDs stay inert direct arguments.
+hostile_create='create;touch CREATE_PWNED.md'
+$binary create "$root" "$hostile_create" --content-file "$create_content" \
+  --write --format json >"$root/create-hostile.json"
+[[ -f "$root/$hostile_create" && ! -e CREATE_PWNED && ! -e "$root/CREATE_PWNED" ]]
+
+# RENAME_NOREPLACE gives exactly one winner to competing creators and never
+# strands a private publication temporary.
+printf 'creator A\n' >"$root/create-a"
+printf 'creator B\n' >"$root/create-b"
+chmod 0600 "$root/create-a" "$root/create-b"
+for sequence in 1 2 3 4 5 6 7 8 9 10; do
+  rm -f "$root/Race.md"
+  $binary create "$root" Race.md --content-file "$root/create-a" --write \
+    >"$root/create-a.out" 2>"$root/create-a.err" &
+  first_pid=$!
+  $binary create "$root" Race.md --content-file "$root/create-b" --write \
+    >"$root/create-b.out" 2>"$root/create-b.err" &
+  second_pid=$!
+  set +e
+  wait "$first_pid"; first_status=$?
+  wait "$second_pid"; second_status=$?
+  set -e
+  if ! { [[ $first_status == 0 && $second_status == 3 ]] \
+          || [[ $first_status == 3 && $second_status == 0 ]]; }; then
+    echo "competing creator statuses: $first_status $second_status" >&2; exit 1
+  fi
+  race_value=$(cat "$root/Race.md")
+  [[ $race_value == 'creator A' || $race_value == 'creator B' ]]
+  [[ $(stat -c %a "$root/Race.md") == 600 ]]
+  ! find "$root" -maxdepth 2 -name '.synapse-editor-*.tmp' | grep -q .
+done
+
+# Create contracts and human presentation remain deterministic en_US/neutral.
+LC_ALL=C.UTF-8 $binary create "$root" 'Locale preview.md' \
+  --content-file "$create_content" --format json >"$root/create-locale-c.json"
+LC_ALL=it_IT.UTF-8 $binary create "$root" 'Locale preview.md' \
+  --content-file "$create_content" --format json >"$root/create-locale-it.json"
+cmp "$root/create-locale-c.json" "$root/create-locale-it.json"
+
 # Exact contracts reject unknown operations, extra fields and plan symlinks.
 python - "$source_file" "$root/invalid-plan.json" "$root/extra-plan.json" <<'PY'
 import hashlib,json,sys
@@ -307,7 +458,14 @@ apply_status=$?
 $binary watch "$source_file" --base-sha256 "$(sha256sum "$source_file" | cut -d' ' -f1)" \
   --timeout-ms 30001 >/dev/null 2>&1
 watch_status=$?
+$binary create "$root" Usage.md --content-file "$create_content" \
+  --write --write >/dev/null 2>&1
+create_write_status=$?
+$binary create "$root" Usage.md --content-file "$create_content" \
+  --content-file "$create_content" >/dev/null 2>&1
+create_content_status=$?
 set -e
-[[ $inspect_status == 2 && $apply_status == 2 && $watch_status == 2 ]]
+[[ $inspect_status == 2 && $apply_status == 2 && $watch_status == 2 \
+   && $create_write_status == 2 && $create_content_status == 2 ]]
 
 echo 'synapse-editor CLI tests: PASS'
