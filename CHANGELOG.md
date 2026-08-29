@@ -2,6 +2,7 @@
 
 ## Unreleased — 0.1.0-alpha.4
 
+- Re-license the first-party lossless mutation provider under the MIT License.
 - Add dry-run-by-default `synapse.editor.attachment-import/v1` for bounded local
   binary sources and non-Markdown vault-relative destinations.
 - Require explicit `fail` or exact-byte `deduplicate` collision policy and a
