@@ -66,6 +66,30 @@ other Editor inputs. Existing destinations, including symlinks and hardlinks,
 exit with status 3 and remain untouched. Concurrent creators have exactly one
 success through `renameat2(RENAME_NOREPLACE)`.
 
+## `synapse.editor.rename/v1`
+
+`rename VAULT SOURCE_ID DESTINATION_ID --base-sha256 HASH` validates an
+exclusive note move without mutation. `--write` requests publication. The
+result contains exactly:
+
+- `schema`: exact value `synapse.editor.rename/v1`;
+- `sourceNoteId`: validated source vault-relative `.md` identity;
+- `destinationNoteId`: distinct validated destination identity;
+- `sourceSha256`: lowercase SHA-256 of the exact moved bytes;
+- `sourceBytes`: source byte count, at most 16 MiB;
+- `renamed`: `false` for a successful preview and `true` only after the same
+  source inode is verified at the destination and both directory updates sync.
+
+Both IDs follow the non-hidden create-ID profile and both parents must already
+exist beneath the descriptor-opened vault. The source must be an owned one-link
+regular UTF-8 file and its content must match `--base-sha256`. The destination
+must not exist as any entry type. Source/base changes and destination collisions
+exit with status 3. Publication uses `renameat2(RENAME_NOREPLACE)`; post-move
+identity, content, parent binding or durability failures are rolled back without
+overwrite when possible and otherwise fail as uncertain I/O errors. No success
+contract is emitted for an ambiguous state. Rename does not inspect or rewrite
+backlinks, aliases, frontmatter or any other note.
+
 ## `synapse.editor.watch/v1`
 
 Successful bounded watcher result containing exactly:

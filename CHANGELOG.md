@@ -1,6 +1,17 @@
 # Changelog
 
-## Unreleased — 0.1.0-alpha.2
+## Unreleased — 0.1.0-alpha.3
+
+- Add dry-run-by-default `synapse.editor.rename/v1` with a required source
+  SHA-256 compare-and-swap precondition.
+- Move only the verified source inode through `renameat2(RENAME_NOREPLACE)`,
+  preserving bytes, mode and extended attributes without replacing any entry.
+- Rebind and sync source/destination parents, verify post-move identity and
+  attempt a no-overwrite rollback for failed postconditions.
+- Keep backlink, alias, frontmatter and multi-file rewriting outside this atomic
+  namespace-only gate.
+
+## 0.1.0-alpha.2
 
 - Add dry-run-by-default `synapse.editor.create/v1` for safe vault-relative note
   creation from separately verified initial UTF-8 content.

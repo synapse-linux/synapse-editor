@@ -35,6 +35,17 @@ vault + relative .md ID + verified initial UTF-8 file
                 │ directory sync
                 ▼
         synapse.editor.create/v1
+
+vault + source ID + destination ID + required base SHA-256
+        │ preview: verify source CAS and destination absence
+        └── explicit --write
+                │ rebind both existing parents beneath vault
+                │ RENAME_NOREPLACE across parent descriptors
+                │ verify same inode/mode/bytes/hash at destination
+                │ sync destination and source parents
+                │ rollback without overwrite on failed postcondition
+                ▼
+        synapse.editor.rename/v1
 ```
 
 ## Lossless editing boundary
@@ -85,6 +96,21 @@ entry. The parent descriptor is rebound to the configured vault-relative path
 before publication and again before success, so a moved parent causes rollback
 rather than publication under a stale location. The published inode, content
 size and hash are checked before syncing the parent and emitting `created=true`.
+
+Existing-note rename uses the same safe vault-relative ID and parent-opening
+rules for both names. The source is opened and read as a one-link regular file;
+its device, inode, mode, exact bytes and caller-supplied base SHA-256 form the
+compare-and-swap precondition. After a second source verification,
+`RENAME_NOREPLACE` atomically changes only the namespace entry. The destination
+is then reopened and proven to be the same inode with unchanged content and mode.
+Both directory descriptors are synced, with a single sync when they identify the
+same directory.
+
+A parent move, source race or failed postcondition triggers a reverse
+`RENAME_NOREPLACE` only when the destination still names the verified source and
+the original source name is absent. Failure to prove or complete that rollback
+is reported as uncertain and never as success. No other Markdown file is opened,
+so backlink rewrite is explicitly outside this single-file namespace operation.
 
 ## Watch boundary
 

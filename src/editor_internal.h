@@ -5,7 +5,7 @@
 #include <stddef.h>
 #include <sys/types.h>
 
-#define SE_VERSION "0.1.0-alpha.2"
+#define SE_VERSION "0.1.0-alpha.3"
 #define SE_PATH_LIMIT 4096U
 #define SE_DOCUMENT_LIMIT (16U * 1024U * 1024U)
 #define SE_PLAN_LIMIT (8U * 1024U * 1024U)
@@ -66,6 +66,14 @@ typedef struct {
     int created;
 } se_create_result;
 
+typedef struct {
+    char *source_note_id;
+    char *destination_note_id;
+    char source_sha256[SE_HASH_HEX_SIZE];
+    size_t source_bytes;
+    int renamed;
+} se_rename_result;
+
 void se_document_init(se_document *document);
 void se_document_free(se_document *document);
 int se_document_open(se_document *document, const char *path,
@@ -84,6 +92,11 @@ int se_note_create(const char *vault_path, const char *note_id,
                    int write_source, se_create_result *result,
                    char *error, size_t error_size);
 void se_create_result_free(se_create_result *result);
+int se_note_rename(const char *vault_path, const char *source_note_id,
+                   const char *destination_note_id, const char *base_sha256,
+                   int write_source, se_rename_result *result,
+                   char *error, size_t error_size);
+void se_rename_result_free(se_rename_result *result);
 int se_document_changed(const se_document *document);
 int se_document_sha256(const se_document *document,
                        char output[SE_HASH_HEX_SIZE]);
@@ -103,5 +116,6 @@ char *se_result_json(const se_document *document, const se_plan_stats *stats,
 char *se_watch_json(const char *base_sha256, int timeout_ms, int changed,
                     size_t *size_out);
 char *se_create_json(const se_create_result *result, size_t *size_out);
+char *se_rename_json(const se_rename_result *result, size_t *size_out);
 
 #endif

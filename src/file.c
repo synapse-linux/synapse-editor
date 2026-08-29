@@ -1046,3 +1046,320 @@ int se_note_create(const char *vault_path, const char *note_id,
     result->created = 1;
     return SE_SAVE_OK;
 }
+
+void se_rename_result_free(se_rename_result *result) {
+    if (!result) return;
+    free(result->source_note_id);
+    free(result->destination_note_id);
+    memset(result, 0, sizeof(*result));
+}
+
+static int valid_lower_sha256(const char *value) {
+    if (!value || strlen(value) != 64U) return 0;
+    for (size_t i = 0; i < 64U; i++)
+        if (!((value[i] >= '0' && value[i] <= '9')
+              || (value[i] >= 'a' && value[i] <= 'f'))) return 0;
+    return 1;
+}
+
+static int rename_name_noreplace(int source_directory, const char *source_name,
+                                 int destination_directory,
+                                 const char *destination_name) {
+#ifdef SYS_renameat2
+    return (int)syscall(SYS_renameat2, source_directory, source_name,
+                        destination_directory, destination_name,
+                        RENAME_NOREPLACE);
+#else
+    (void)source_directory; (void)source_name;
+    (void)destination_directory; (void)destination_name;
+    errno = ENOSYS;
+    return -1;
+#endif
+}
+
+static int sync_note_parents(int source_directory,
+                             int destination_directory) {
+    struct stat source_status;
+    struct stat destination_status;
+    if (fstat(source_directory, &source_status) != 0
+        || fstat(destination_directory, &destination_status) != 0)
+        return -1;
+    if (fsync(destination_directory) != 0) return -1;
+    if (source_status.st_dev == destination_status.st_dev
+        && source_status.st_ino == destination_status.st_ino) return 0;
+    return fsync(source_directory);
+}
+
+static int note_entry_absent(int directory, const char *name) {
+    struct stat status;
+    if (fstatat(directory, name, &status, AT_SYMLINK_NOFOLLOW) == 0) return 0;
+    return errno == ENOENT;
+}
+
+static int note_entry_identity(int directory, const char *name,
+                               const struct stat *expected) {
+    struct stat status;
+    return fstatat(directory, name, &status, AT_SYMLINK_NOFOLLOW) == 0
+           && status.st_dev == expected->st_dev
+           && status.st_ino == expected->st_ino;
+}
+
+static int verify_note_at(int directory, const char *name,
+                          const struct stat *identity, mode_t expected_mode,
+                          const char *expected_hash, size_t expected_size,
+                          struct stat *observed_out,
+                          char *error, size_t error_size) {
+    int file = -1;
+    struct stat status;
+    unsigned char *data = NULL;
+    size_t size = 0;
+    if (open_regular_at(directory, name, SE_DOCUMENT_LIMIT, &file, &status,
+                        error, error_size) != 0
+        || status.st_dev != identity->st_dev || status.st_ino != identity->st_ino
+        || (status.st_mode & 07777) != (expected_mode & 07777)
+        || read_fd_all(file, &status, SE_DOCUMENT_LIMIT, &data, &size,
+                       error, error_size) != 0) {
+        if (file >= 0) close(file);
+        free(data);
+        set_error(error, error_size, "note identity or content changed");
+        return -1;
+    }
+    char hash[SE_HASH_HEX_SIZE];
+    int valid = size == expected_size && se_sha256(data, size, hash) == 0
+                && strcmp(hash, expected_hash) == 0;
+    free(data);
+    close(file);
+    if (!valid) {
+        set_error(error, error_size, "note identity or content changed");
+        return -1;
+    }
+    if (observed_out) *observed_out = status;
+    return 0;
+}
+
+static int rollback_note_rename(int source_directory, const char *source_name,
+                                int destination_directory,
+                                const char *destination_name,
+                                const struct stat *identity) {
+    if (!note_entry_identity(destination_directory, destination_name, identity)
+        || !note_entry_absent(source_directory, source_name)) return -1;
+    if (rename_name_noreplace(destination_directory, destination_name,
+                              source_directory, source_name) != 0) return -1;
+    if (!note_entry_identity(source_directory, source_name, identity)
+        || !note_entry_absent(destination_directory, destination_name)) return -1;
+    return sync_note_parents(source_directory, destination_directory);
+}
+
+static int renamed_failure(int source_directory, const char *source_name,
+                           int destination_directory,
+                           const char *destination_name,
+                           const struct stat *identity, int safe_result,
+                           const char *rolled_back_message,
+                           const char *uncertain_message,
+                           char *error, size_t error_size) {
+    if (rollback_note_rename(source_directory, source_name,
+                             destination_directory, destination_name,
+                             identity) == 0) {
+        set_error(error, error_size, "%s", rolled_back_message);
+        return safe_result;
+    }
+    set_error(error, error_size, "%s", uncertain_message);
+    return SE_SAVE_ERROR;
+}
+
+int se_note_rename(const char *vault_path, const char *source_note_id,
+                   const char *destination_note_id, const char *base_sha256,
+                   int write_source, se_rename_result *result,
+                   char *error, size_t error_size) {
+    if (!result || (write_source != 0 && write_source != 1)
+        || !valid_lower_sha256(base_sha256)) {
+        set_error(error, error_size, "rename request is invalid or exceeds bound");
+        return SE_SAVE_ERROR;
+    }
+    memset(result, 0, sizeof(*result));
+    if (!markdown_note_id(source_note_id)
+        || !markdown_note_id(destination_note_id)
+        || strcmp(source_note_id, destination_note_id) == 0) {
+        set_error(error, error_size,
+                  "source and destination must be distinct safe relative Markdown paths");
+        return SE_SAVE_ERROR;
+    }
+    result->source_note_id = strdup(source_note_id);
+    result->destination_note_id = strdup(destination_note_id);
+    if (!result->source_note_id || !result->destination_note_id) {
+        se_rename_result_free(result);
+        set_error(error, error_size, "cannot allocate bounded rename request");
+        return SE_SAVE_ERROR;
+    }
+
+    int vault = -1;
+    int source_directory = -1;
+    int destination_directory = -1;
+    int source_file = -1;
+    char *source_name = NULL;
+    char *destination_name = NULL;
+    unsigned char *source_data = NULL;
+    size_t source_size = 0;
+    struct stat source_status;
+    int outcome = SE_SAVE_ERROR;
+
+    if (open_directory_path(vault_path, &vault, error, error_size) != 0
+        || open_note_parent(vault, source_note_id, &source_directory,
+                            &source_name, error, error_size) != 0
+        || open_note_parent(vault, destination_note_id, &destination_directory,
+                            &destination_name, error, error_size) != 0) goto cleanup;
+    close(vault);
+    vault = -1;
+
+    if (open_regular_at(source_directory, source_name, SE_DOCUMENT_LIMIT,
+                        &source_file, &source_status,
+                        error, error_size) != 0) {
+        set_error(error, error_size,
+                  "conflict: source note is unavailable or changed");
+        outcome = SE_SAVE_CONFLICT;
+        goto cleanup;
+    }
+    if (read_fd_all(source_file, &source_status, SE_DOCUMENT_LIMIT,
+                    &source_data, &source_size, error, error_size) != 0) {
+        set_error(error, error_size, "conflict: source note changed while reading");
+        outcome = SE_SAVE_CONFLICT;
+        goto cleanup;
+    }
+    if (!se_utf8_valid(source_data, source_size)
+        || se_sha256(source_data, source_size, result->source_sha256) != 0) {
+        set_error(error, error_size,
+                  "source note is not valid bounded non-NUL UTF-8");
+        goto cleanup;
+    }
+    result->source_bytes = source_size;
+    if (strcmp(result->source_sha256, base_sha256) != 0) {
+        set_error(error, error_size,
+                  "conflict: source SHA-256 does not match rename base");
+        outcome = SE_SAVE_CONFLICT;
+        goto cleanup;
+    }
+
+    struct stat destination_existing;
+    if (fstatat(destination_directory, destination_name,
+                &destination_existing, AT_SYMLINK_NOFOLLOW) == 0) {
+        set_error(error, error_size, "conflict: rename destination already exists");
+        outcome = SE_SAVE_CONFLICT;
+        goto cleanup;
+    }
+    if (errno != ENOENT) {
+        set_error(error, error_size, "cannot verify exclusive rename destination");
+        goto cleanup;
+    }
+    if (!owned_safe_directory(source_directory)
+        || !owned_safe_directory(destination_directory)
+        || !note_parent_matches_path(vault_path, source_note_id, source_directory)
+        || !note_parent_matches_path(vault_path, destination_note_id,
+                                     destination_directory)) {
+        set_error(error, error_size,
+                  "conflict: rename parent identity or permissions changed");
+        outcome = SE_SAVE_CONFLICT;
+        goto cleanup;
+    }
+    if (verify_note_at(source_directory, source_name, &source_status,
+                       source_status.st_mode, result->source_sha256,
+                       result->source_bytes, NULL,
+                       error, error_size) != 0) {
+        set_error(error, error_size,
+                  "conflict: source identity or content changed before rename");
+        outcome = SE_SAVE_CONFLICT;
+        goto cleanup;
+    }
+    if (!write_source) {
+        outcome = SE_SAVE_OK;
+        goto cleanup;
+    }
+
+    if (rename_name_noreplace(source_directory, source_name,
+                              destination_directory, destination_name) != 0) {
+        int saved = errno;
+        if (saved == EEXIST || saved == ENOENT || saved == ENOTEMPTY
+            || saved == EISDIR || saved == ENOTDIR) {
+            set_error(error, error_size,
+                      "conflict: source changed or rename destination exists");
+            outcome = SE_SAVE_CONFLICT;
+        } else {
+            errno = saved;
+            set_error(error, error_size,
+                      "exclusive atomic rename is unavailable; note was not moved");
+        }
+        goto cleanup;
+    }
+
+    struct stat descriptor_status;
+    struct stat published_status;
+    int published_valid = fstat(source_file, &descriptor_status) == 0
+        && descriptor_status.st_dev == source_status.st_dev
+        && descriptor_status.st_ino == source_status.st_ino
+        && descriptor_status.st_uid == geteuid()
+        && descriptor_status.st_nlink == 1
+        && (descriptor_status.st_mode & 07777) == (source_status.st_mode & 07777)
+        && verify_note_at(destination_directory, destination_name,
+                          &source_status, source_status.st_mode,
+                          result->source_sha256, result->source_bytes,
+                          &published_status, error, error_size) == 0
+        && note_entry_absent(source_directory, source_name);
+    if (!published_valid) {
+        outcome = renamed_failure(source_directory, source_name,
+            destination_directory, destination_name, &source_status,
+            SE_SAVE_CONFLICT,
+            "conflict: source changed during atomic rename and was rolled back",
+            "rename verification failed; recovery may be required",
+            error, error_size);
+        goto cleanup;
+    }
+    if (!owned_safe_directory(source_directory)
+        || !owned_safe_directory(destination_directory)
+        || !note_parent_matches_path(vault_path, source_note_id, source_directory)
+        || !note_parent_matches_path(vault_path, destination_note_id,
+                                     destination_directory)) {
+        outcome = renamed_failure(source_directory, source_name,
+            destination_directory, destination_name, &source_status,
+            SE_SAVE_CONFLICT,
+            "conflict: rename parent moved and the note was rolled back",
+            "rename parent moved after publication; recovery may be required",
+            error, error_size);
+        goto cleanup;
+    }
+    if (sync_note_parents(source_directory, destination_directory) != 0) {
+        outcome = renamed_failure(source_directory, source_name,
+            destination_directory, destination_name, &source_status,
+            SE_SAVE_ERROR,
+            "rename directory sync failed and the note was rolled back",
+            "rename directory sync failed; recovery may be required",
+            error, error_size);
+        goto cleanup;
+    }
+    if (!note_parent_matches_path(vault_path, source_note_id, source_directory)
+        || !note_parent_matches_path(vault_path, destination_note_id,
+                                     destination_directory)
+        || !note_entry_absent(source_directory, source_name)
+        || verify_note_at(destination_directory, destination_name,
+                          &source_status, source_status.st_mode,
+                          result->source_sha256, result->source_bytes,
+                          &published_status, error, error_size) != 0) {
+        outcome = renamed_failure(source_directory, source_name,
+            destination_directory, destination_name, &source_status,
+            SE_SAVE_CONFLICT,
+            "conflict: rename postcondition changed and was rolled back",
+            "rename postcondition changed after sync; recovery may be required",
+            error, error_size);
+        goto cleanup;
+    }
+    result->renamed = 1;
+    outcome = SE_SAVE_OK;
+
+cleanup:
+    free(source_data);
+    if (source_file >= 0) close(source_file);
+    if (source_directory >= 0) close(source_directory);
+    if (destination_directory >= 0) close(destination_directory);
+    if (vault >= 0) close(vault);
+    free(source_name);
+    free(destination_name);
+    return outcome;
+}

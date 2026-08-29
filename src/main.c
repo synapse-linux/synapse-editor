@@ -15,11 +15,14 @@ static void usage(FILE *output) {
           "  synapse-editor apply FILE --plan PLAN [--write] [--format text|json]\n"
           "  synapse-editor create VAULT NOTE_ID --content-file FILE [--write]\n"
           "                              [--format text|json]\n"
+          "  synapse-editor rename VAULT SOURCE_ID DESTINATION_ID\n"
+          "                              --base-sha256 HASH [--write]\n"
+          "                              [--format text|json]\n"
           "  synapse-editor watch FILE --base-sha256 HASH [--timeout-ms 0..30000]\n"
           "                            [--format text|json]\n"
           "\n"
-          "Lossless bounded UTF-8 source editing. Apply and create preview by\n"
-          "default; source mutation requires --write and verified authority.\n",
+          "Lossless bounded UTF-8 source editing. Apply, create and rename\n"
+          "preview by default; mutation requires --write and verified authority.\n",
           output);
 }
 
@@ -128,6 +131,52 @@ static int valid_sha256(const char *value) {
         if (!((value[i] >= '0' && value[i] <= '9')
               || (value[i] >= 'a' && value[i] <= 'f'))) return 0;
     return 1;
+}
+
+static int command_rename(int argc, char **argv) {
+    if (argc < 7) return 2;
+    output_format format = OUTPUT_TEXT;
+    const char *base_hash = NULL;
+    int write_source = 0;
+    int format_seen = 0;
+    for (int i = 5; i < argc; i++) {
+        if (strcmp(argv[i], "--base-sha256") == 0 && i + 1 < argc
+            && !base_hash) {
+            base_hash = argv[++i];
+        } else if (strcmp(argv[i], "--write") == 0 && !write_source) {
+            write_source = 1;
+        } else if (strcmp(argv[i], "--format") == 0 && i + 1 < argc
+                   && !format_seen) {
+            if (parse_format(argv[++i], &format) != 0) return 2;
+            format_seen = 1;
+        } else return 2;
+    }
+    if (!valid_sha256(base_hash)) return 2;
+    char error[512] = {0};
+    se_rename_result result;
+    int renamed = se_note_rename(argv[2], argv[3], argv[4], base_hash,
+                                 write_source, &result, error, sizeof(error));
+    if (renamed != SE_SAVE_OK) {
+        fprintf(stderr, "synapse-editor: %s\n",
+                error[0] ? error : "cannot rename note");
+        se_rename_result_free(&result);
+        return renamed == SE_SAVE_CONFLICT ? 3 : 1;
+    }
+    if (format == OUTPUT_JSON) {
+        size_t size = 0;
+        char *json = se_rename_json(&result, &size);
+        if (!json) {
+            se_rename_result_free(&result);
+            return 1;
+        }
+        write_json(json, size);
+    } else {
+        printf("Editor rename: %s -> %s, %zu bytes, renamed %s\n",
+               result.source_note_id, result.destination_note_id,
+               result.source_bytes, result.renamed ? "yes" : "no");
+    }
+    se_rename_result_free(&result);
+    return 0;
 }
 
 static int command_apply(int argc, char **argv) {
@@ -261,6 +310,8 @@ int main(int argc, char **argv) {
         result = command_apply(argc, argv);
     else if (argc >= 2 && strcmp(argv[1], "create") == 0)
         result = command_create(argc, argv);
+    else if (argc >= 2 && strcmp(argv[1], "rename") == 0)
+        result = command_rename(argc, argv);
     else if (argc >= 2 && strcmp(argv[1], "watch") == 0)
         result = command_watch(argc, argv);
     if (result == 2) usage(stderr);

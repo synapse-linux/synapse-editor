@@ -6,7 +6,7 @@ root=$(mktemp -d)
 trap 'rm -rf "$root"' EXIT
 chmod 0700 "$root"
 
-[[ $($binary --version) == 'synapse-editor 0.1.0-alpha.2' ]]
+[[ $($binary --version) == 'synapse-editor 0.1.0-alpha.3' ]]
 $binary --help | grep -Fq 'Lossless bounded UTF-8 source editing'
 
 source_file="$root/Knowledge Note.md"
@@ -380,6 +380,161 @@ LC_ALL=it_IT.UTF-8 $binary create "$root" 'Locale preview.md' \
   --content-file "$create_content" --format json >"$root/create-locale-it.json"
 cmp "$root/create-locale-c.json" "$root/create-locale-it.json"
 
+# Rename is dry-run by default and moves the verified source inode atomically
+# only after explicit --write. The receipt is path-free and content-bound.
+mkdir -m 0700 "$root/rename-source" "$root/rename-destination"
+rename_source="$root/rename-source/Original.md"
+printf '# Rename 🚀\n\nOpaque [[Old target]].\n' >"$rename_source"
+chmod 0640 "$rename_source"
+rename_hash=$(sha256sum "$rename_source" | cut -d' ' -f1)
+rename_inode=$(stat -c %i "$rename_source")
+$binary rename "$root" rename-source/Original.md \
+  rename-destination/Renamed.md --base-sha256 "$rename_hash" --format json \
+  >"$root/rename-preview.json"
+[[ -f $rename_source && ! -e $root/rename-destination/Renamed.md ]]
+$binary rename "$root" rename-source/Original.md \
+  rename-destination/Renamed.md --base-sha256 "$rename_hash" --write \
+  --format json >"$root/rename-written.json"
+python - "$root" "$root/rename-preview.json" "$root/rename-written.json" <<'PY'
+import hashlib,json,os,stat,sys
+root,preview_path,written_path=sys.argv[1:]
+preview=json.load(open(preview_path)); written=json.load(open(written_path))
+expected={'schema','sourceNoteId','destinationNoteId','sourceSha256','sourceBytes','renamed'}
+assert set(preview)==expected and set(written)==expected
+assert preview['schema']==written['schema']=='synapse.editor.rename/v1'
+assert preview['sourceNoteId']==written['sourceNoteId']=='rename-source/Original.md'
+assert preview['destinationNoteId']==written['destinationNoteId']=='rename-destination/Renamed.md'
+target=os.path.join(root,'rename-destination/Renamed.md'); data=open(target,'rb').read()
+assert preview['sourceSha256']==written['sourceSha256']==hashlib.sha256(data).hexdigest()
+assert preview['sourceBytes']==written['sourceBytes']==len(data)
+assert preview['renamed'] is False and written['renamed'] is True
+assert os.path.realpath(root) not in open(written_path).read()
+PY
+rename_target="$root/rename-destination/Renamed.md"
+[[ ! -e $rename_source && -f $rename_target ]]
+[[ $(stat -c %i "$rename_target") == "$rename_inode" ]]
+[[ $(stat -c %a "$rename_target") == 640 ]]
+
+# Stale bases and every existing destination type are typed conflicts. Neither
+# the source nor destination is changed and no backlink/source rewriting occurs.
+cp "$rename_target" "$root/rename-before.md"
+set +e
+$binary rename "$root" rename-destination/Renamed.md Stale.md \
+  --base-sha256 "$(printf '%064d' 0)" --write \
+  >"$root/rename-stale.out" 2>"$root/rename-stale.err"
+rename_stale_status=$?
+set -e
+[[ $rename_stale_status == 3 ]]
+grep -Fq 'conflict: source SHA-256 does not match rename base' \
+  "$root/rename-stale.err"
+cmp "$rename_target" "$root/rename-before.md"
+printf 'occupied\n' >"$root/Occupied.md"
+ln -s Occupied.md "$root/Occupied-link.md"
+ln "$root/Occupied.md" "$root/Occupied-hardlink.md"
+mkdir -m 0700 "$root/Occupied-directory.md"
+for target in Occupied.md Occupied-link.md Occupied-hardlink.md \
+              Occupied-directory.md; do
+  set +e
+  $binary rename "$root" rename-destination/Renamed.md "$target" \
+    --base-sha256 "$rename_hash" --write >/dev/null \
+    2>"$root/rename-existing.err"
+  rename_existing_status=$?
+  set -e
+  [[ $rename_existing_status == 3 ]]
+  cmp "$rename_target" "$root/rename-before.md"
+done
+rm "$root/Occupied-link.md" "$root/Occupied-hardlink.md" \
+   "$root/Occupied.md"
+rmdir "$root/Occupied-directory.md"
+
+# Invalid, hidden, missing-parent and symlink-parent IDs fail without moving the
+# source. Shell-looking IDs remain inert direct arguments.
+ln -s rename-source "$root/rename-parent-link"
+for destination in '../escape.md' '/absolute.md' 'a//b.md' './dot.md' \
+                   '.hidden.md' '.obsidian/Hidden.md' 'missing-extension' \
+                   'missing/Parent.md' 'rename-parent-link/Escape.md' \
+                   'rename-destination/Renamed.md'; do
+  set +e
+  $binary rename "$root" rename-destination/Renamed.md "$destination" \
+    --base-sha256 "$rename_hash" --write >/dev/null \
+    2>"$root/rename-invalid.err"
+  rename_invalid_status=$?
+  set -e
+  if [[ $destination == rename-destination/Renamed.md ]]; then
+    [[ $rename_invalid_status == 1 ]]
+  else
+    [[ $rename_invalid_status == 1 ]]
+  fi
+done
+rm "$root/rename-parent-link"
+hostile_rename='rename;touch RENAME_PWNED.md'
+$binary rename "$root" rename-destination/Renamed.md "$hostile_rename" \
+  --base-sha256 "$rename_hash" --write --format json \
+  >"$root/rename-hostile.json"
+[[ -f "$root/$hostile_rename" && ! -e RENAME_PWNED \
+   && ! -e "$root/RENAME_PWNED" ]]
+rename_target="$root/$hostile_rename"
+
+# Two concurrent destinations for one source have one winner. A second race
+# proves that two sources cannot replace the same destination.
+for sequence in 1 2 3 4 5 6 7 8 9 10; do
+  rm -f "$root/Rename-A.md" "$root/Rename-B.md" "$root/Rename-race.md"
+  printf 'rename race\n' >"$root/Rename-race.md"
+  race_hash=$(sha256sum "$root/Rename-race.md" | cut -d' ' -f1)
+  $binary rename "$root" Rename-race.md Rename-A.md \
+    --base-sha256 "$race_hash" --write >"$root/rename-a.out" \
+    2>"$root/rename-a.err" & first_pid=$!
+  $binary rename "$root" Rename-race.md Rename-B.md \
+    --base-sha256 "$race_hash" --write >"$root/rename-b.out" \
+    2>"$root/rename-b.err" & second_pid=$!
+  set +e
+  wait "$first_pid"; first_status=$?
+  wait "$second_pid"; second_status=$?
+  set -e
+  if ! { [[ $first_status == 0 && $second_status == 3 ]] \
+          || [[ $first_status == 3 && $second_status == 0 ]]; }; then
+    echo "competing rename statuses: $first_status $second_status" >&2; exit 1
+  fi
+  [[ ! -e $root/Rename-race.md ]]
+  winner_count=0
+  [[ -f $root/Rename-A.md ]] && winner_count=$((winner_count + 1))
+  [[ -f $root/Rename-B.md ]] && winner_count=$((winner_count + 1))
+  [[ $winner_count == 1 ]]
+
+  rm -f "$root/Common.md" "$root/Source-A.md" "$root/Source-B.md"
+  printf 'same destination\n' >"$root/Source-A.md"
+  cp "$root/Source-A.md" "$root/Source-B.md"
+  common_hash=$(sha256sum "$root/Source-A.md" | cut -d' ' -f1)
+  $binary rename "$root" Source-A.md Common.md --base-sha256 "$common_hash" \
+    --write >"$root/common-a.out" 2>"$root/common-a.err" & first_pid=$!
+  $binary rename "$root" Source-B.md Common.md --base-sha256 "$common_hash" \
+    --write >"$root/common-b.out" 2>"$root/common-b.err" & second_pid=$!
+  set +e
+  wait "$first_pid"; first_status=$?
+  wait "$second_pid"; second_status=$?
+  set -e
+  if ! { [[ $first_status == 0 && $second_status == 3 ]] \
+          || [[ $first_status == 3 && $second_status == 0 ]]; }; then
+    echo "shared destination statuses: $first_status $second_status" >&2; exit 1
+  fi
+  [[ -f $root/Common.md ]]
+  loser_count=0
+  [[ -f $root/Source-A.md ]] && loser_count=$((loser_count + 1))
+  [[ -f $root/Source-B.md ]] && loser_count=$((loser_count + 1))
+  [[ $loser_count == 1 ]]
+done
+
+# Rename presentation and contract bytes are locale-neutral.
+printf 'locale rename\n' >"$root/Locale-rename.md"
+locale_rename_hash=$(sha256sum "$root/Locale-rename.md" | cut -d' ' -f1)
+LC_ALL=C.UTF-8 $binary rename "$root" Locale-rename.md Locale-target.md \
+  --base-sha256 "$locale_rename_hash" --format json \
+  >"$root/rename-locale-c.json"
+LC_ALL=it_IT.UTF-8 $binary rename "$root" Locale-rename.md Locale-target.md \
+  --base-sha256 "$locale_rename_hash" --format json \
+  >"$root/rename-locale-it.json"
+cmp "$root/rename-locale-c.json" "$root/rename-locale-it.json"
+
 # Exact contracts reject unknown operations, extra fields and plan symlinks.
 python - "$source_file" "$root/invalid-plan.json" "$root/extra-plan.json" <<'PY'
 import hashlib,json,sys
@@ -464,8 +619,16 @@ create_write_status=$?
 $binary create "$root" Usage.md --content-file "$create_content" \
   --content-file "$create_content" >/dev/null 2>&1
 create_content_status=$?
+$binary rename "$root" Locale-rename.md Locale-target.md \
+  --base-sha256 "$locale_rename_hash" --write --write >/dev/null 2>&1
+rename_write_status=$?
+$binary rename "$root" Locale-rename.md Locale-target.md \
+  --base-sha256 "$locale_rename_hash" --base-sha256 "$locale_rename_hash" \
+  >/dev/null 2>&1
+rename_hash_status=$?
 set -e
 [[ $inspect_status == 2 && $apply_status == 2 && $watch_status == 2 \
-   && $create_write_status == 2 && $create_content_status == 2 ]]
+   && $create_write_status == 2 && $create_content_status == 2 \
+   && $rename_write_status == 2 && $rename_hash_status == 2 ]]
 
 echo 'synapse-editor CLI tests: PASS'

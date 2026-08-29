@@ -284,7 +284,82 @@ int main(void) {
                           error, sizeof(error)) == SE_SAVE_ERROR);
     se_create_result_free(&creation);
 
+    char created_hash[SE_HASH_HEX_SIZE];
+    assert(se_sha256(created_content, sizeof(created_content) - 1U,
+                     created_hash) == 0);
+    struct stat rename_before;
+    assert(stat(created_path, &rename_before) == 0);
+    int rename_xattr = setxattr(created_path, "user.synapse-rename-test",
+                                "kept", 4U, 0) == 0;
+    if (!rename_xattr) assert(errno == ENOTSUP || errno == EOPNOTSUPP);
+    se_rename_result renamed;
+    assert(se_note_rename(root, "Created note.md", "Renamed note.md",
+                          created_hash, 0, &renamed,
+                          error, sizeof(error)) == SE_SAVE_OK);
+    assert(renamed.renamed == 0
+           && renamed.source_bytes == sizeof(created_content) - 1U
+           && strcmp(renamed.source_sha256, created_hash) == 0);
+    se_rename_result_free(&renamed);
+    assert(access(created_path, F_OK) == 0);
+    char renamed_path[SE_PATH_LIMIT + 1U];
+    assert(snprintf(renamed_path, sizeof(renamed_path),
+                    "%s/Renamed note.md", root) > 0);
+    assert(access(renamed_path, F_OK) != 0 && errno == ENOENT);
+
+    assert(se_note_rename(root, "Created note.md", "Renamed note.md",
+                          created_hash, 1, &renamed,
+                          error, sizeof(error)) == SE_SAVE_OK);
+    assert(renamed.renamed == 1);
+    se_rename_result_free(&renamed);
+    assert(access(created_path, F_OK) != 0 && errno == ENOENT);
+    struct stat rename_after;
+    assert(stat(renamed_path, &rename_after) == 0
+           && rename_after.st_dev == rename_before.st_dev
+           && rename_after.st_ino == rename_before.st_ino
+           && (rename_after.st_mode & 07777) == (rename_before.st_mode & 07777));
+    published = read_file(renamed_path, &published_size);
+    assert(published_size == sizeof(created_content) - 1U
+           && memcmp(published, created_content, published_size) == 0);
+    free(published);
+    if (rename_xattr) {
+        char value[8] = {0};
+        assert(getxattr(renamed_path, "user.synapse-rename-test",
+                        value, sizeof(value)) == 4);
+        assert(memcmp(value, "kept", 4U) == 0);
+    }
+
+    static const char zero_hash[] =
+        "0000000000000000000000000000000000000000000000000000000000000000";
+    assert(se_note_rename(root, "Renamed note.md", "Stale.md", zero_hash,
+                          1, &renamed, error, sizeof(error)) == SE_SAVE_CONFLICT);
+    se_rename_result_free(&renamed);
+    assert(access(renamed_path, F_OK) == 0);
+    char occupied_path[SE_PATH_LIMIT + 1U];
+    assert(snprintf(occupied_path, sizeof(occupied_path), "%s/Occupied.md", root) > 0);
+    write_file(occupied_path, second_text, sizeof(second_text) - 1U, 0600);
+    assert(se_note_rename(root, "Renamed note.md", "Occupied.md", created_hash,
+                          1, &renamed, error, sizeof(error)) == SE_SAVE_CONFLICT);
+    se_rename_result_free(&renamed);
+    published = read_file(occupied_path, &published_size);
+    assert(published_size == sizeof(second_text) - 1U
+           && memcmp(published, second_text, published_size) == 0);
+    free(published);
+    assert(unlink(occupied_path) == 0);
+    assert(link(renamed_path, created_path) == 0);
+    assert(se_note_rename(root, "Renamed note.md", "Hardlinked move.md",
+                          created_hash, 1, &renamed,
+                          error, sizeof(error)) == SE_SAVE_CONFLICT);
+    se_rename_result_free(&renamed);
     assert(unlink(created_path) == 0);
+    assert(se_note_rename(root, "Renamed note.md", ".hidden.md", created_hash,
+                          1, &renamed, error, sizeof(error)) == SE_SAVE_ERROR);
+    se_rename_result_free(&renamed);
+    assert(se_note_rename(root, "Renamed note.md", "Renamed note.md", created_hash,
+                          1, &renamed, error, sizeof(error)) == SE_SAVE_ERROR);
+    se_rename_result_free(&renamed);
+    assert_no_temporaries(root);
+
+    assert(unlink(renamed_path) == 0);
     assert(unlink(path) == 0);
     assert(rmdir(root) == 0);
     puts("synapse-editor unit tests: PASS");

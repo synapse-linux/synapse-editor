@@ -11,6 +11,8 @@ synapse-editor apply Note.md --plan edit.json --format json
 synapse-editor apply Note.md --plan edit.json --write --format json
 synapse-editor create /path/to/vault 'New note.md' --content-file initial.md --format json
 synapse-editor create /path/to/vault 'New note.md' --content-file initial.md --write --format json
+synapse-editor rename /path/to/vault 'Old note.md' 'folder/New note.md' --base-sha256 HASH --format json
+synapse-editor rename /path/to/vault 'Old note.md' 'folder/New note.md' --base-sha256 HASH --write --format json
 synapse-editor watch Note.md --base-sha256 HASH --timeout-ms 1000 --format json
 ```
 
@@ -23,6 +25,11 @@ not reconstructed Markdown transformations.
 vault-relative `.md` identity whose parent already exists, reads the initial
 bytes from a separately verified owned regular file, and publishes with
 `renameat2(RENAME_NOREPLACE)`. It never replaces an existing path.
+
+`rename` validates a source note against a required base SHA-256 and previews by
+default. Explicit `--write` moves the same verified inode to a distinct safe
+vault-relative `.md` identity with `RENAME_NOREPLACE`. The destination parent
+must already exist. The command never rewrites backlinks or any other note.
 
 ## Plan example
 
@@ -66,6 +73,12 @@ sync, and an exclusive atomic rename. A concurrent creator has exactly one
 winner; every loser receives a typed conflict. The target identity, exact bytes
 and SHA-256 are verified before a success receipt is emitted.
 
+Existing note rename verifies source device, inode, link count, exact content and
+base SHA-256 before moving the name. Source and destination parents are rebound
+to the configured vault path before and after publication. The destination
+cannot exist. Failed post-publication verification attempts a no-replace rollback
+and never reports success for an ambiguous state.
+
 ## Safe profile
 
 - Source document or initial create content: at most 16 MiB of valid non-NUL UTF-8.
@@ -80,6 +93,9 @@ and SHA-256 are verified before a success receipt is emitted.
 - Source, plan and create-content files and parent path components may not be symlinks.
 - Create IDs are relative `.md` paths with at most 64 non-hidden components; the parent must exist.
 - New notes are private mode `0600` and never replace any existing directory entry.
+- Rename preserves the source inode, mode, bytes and extended attributes; source
+  and destination IDs must be distinct safe relative `.md` paths.
+- Rename never edits backlinks, frontmatter, aliases or any other Markdown file.
 - Human output is deterministic `en_US`; JSON is locale-neutral.
 
 ## Boundary
@@ -89,6 +105,7 @@ no shared-library ABI yet. Markdown semantics and source-range discovery belong
 to Synapse Doc; this component owns only the raw lossless buffer, history,
 conflict detection, watching and atomic publication.
 
-Only synthetic copies were written during qualification. GUI integration,
-long-lived multi-document sessions, formatting commands, collaborative merging,
-rename, attachment import, packaging and Synapse OS composition remain later gates.
+Only synthetic copies were written during qualification. Long-lived
+multi-document sessions, formatting commands, backlink rewrite transactions,
+collaborative merging, attachment import, packaging and Synapse OS composition
+remain later gates.

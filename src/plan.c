@@ -233,6 +233,28 @@ char *se_create_json(const se_create_result *result, size_t *size_out) {
     return serialize(root, size_out);
 }
 
+char *se_rename_json(const se_rename_result *result, size_t *size_out) {
+    if (!result || !result->source_note_id || !result->destination_note_id
+        || !valid_sha256(result->source_sha256)
+        || result->source_bytes > SE_DOCUMENT_LIMIT
+        || (result->renamed != 0 && result->renamed != 1)) return NULL;
+    json_object *root = json_object_new_object();
+    if (!root) return NULL;
+    json_object_object_add(root, "schema",
+                           json_object_new_string("synapse.editor.rename/v1"));
+    json_object_object_add(root, "sourceNoteId",
+                           json_object_new_string(result->source_note_id));
+    json_object_object_add(root, "destinationNoteId",
+                           json_object_new_string(result->destination_note_id));
+    json_object_object_add(root, "sourceSha256",
+                           json_object_new_string(result->source_sha256));
+    json_object_object_add(root, "sourceBytes",
+                           json_object_new_int64((int64_t)result->source_bytes));
+    json_object_object_add(root, "renamed",
+                           json_object_new_boolean(result->renamed));
+    return serialize(root, size_out);
+}
+
 char *se_result_json(const se_document *document, const se_plan_stats *stats,
                      int wrote, size_t *size_out) {
     if (!document || !document->data || !stats) return NULL;
