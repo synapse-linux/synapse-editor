@@ -46,6 +46,16 @@ vault + source ID + destination ID + required base SHA-256
                 │ rollback without overwrite on failed postcondition
                 ▼
         synapse.editor.rename/v1
+
+local binary source + attachment ID + required collision policy
+        │ preview: hash source and validate destination
+        └── explicit --write + required source SHA-256
+                │ private same-parent mode-0600 temporary + file sync
+                │ rebind existing parent beneath vault
+                │ RENAME_NOREPLACE + destination byte/hash verification
+                │ directory sync; optional exact-byte deduplication
+                ▼
+        synapse.editor.attachment-import/v1
 ```
 
 ## Lossless editing boundary
@@ -111,6 +121,22 @@ A parent move, source race or failed postcondition triggers a reverse
 the original source name is absent. Failure to prove or complete that rollback
 is reported as uncertain and never as success. No other Markdown file is opened,
 so backlink rewrite is explicitly outside this single-file namespace operation.
+
+Attachment import accepts arbitrary bytes but keeps source and destination
+bounded independently from Markdown documents. The local source is read through
+the same owned, one-link, regular-file path discipline, with no UTF-8 requirement.
+A write requires the digest of the exact buffered source. Attachment identities
+reuse the non-hidden descriptor-relative path rules but reject `.md` suffixes so
+note creation cannot be bypassed.
+
+The destination parent must already exist and remain rebound to the configured
+vault. A private mode-`0600` temporary is synced and published with
+`RENAME_NOREPLACE`; the created inode, size and SHA-256 are verified before and
+after directory sync. Rollback removes a destination only while it still names
+the proven created inode. The `deduplicate` collision policy never replaces an
+entry: it succeeds only for an owned private one-link regular file with identical
+size and SHA-256. Editor performs no network access and does not modify a note to
+insert an attachment reference.
 
 ## Watch boundary
 

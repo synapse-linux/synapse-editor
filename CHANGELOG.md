@@ -1,6 +1,17 @@
 # Changelog
 
-## Unreleased — 0.1.0-alpha.3
+## Unreleased — 0.1.0-alpha.4
+
+- Add dry-run-by-default `synapse.editor.attachment-import/v1` for bounded local
+  binary sources and non-Markdown vault-relative destinations.
+- Require explicit `fail` or exact-byte `deduplicate` collision policy and a
+  source SHA-256 for every write.
+- Publish private mode-`0600` attachments through same-parent temporaries,
+  `RENAME_NOREPLACE`, parent rebinding, content verification and directory sync.
+- Keep remote acquisition and Markdown reference insertion outside attachment
+  import authority.
+
+## 0.1.0-alpha.3
 
 - Add dry-run-by-default `synapse.editor.rename/v1` with a required source
   SHA-256 compare-and-swap precondition.

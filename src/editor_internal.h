@@ -5,9 +5,10 @@
 #include <stddef.h>
 #include <sys/types.h>
 
-#define SE_VERSION "0.1.0-alpha.3"
+#define SE_VERSION "0.1.0-alpha.4"
 #define SE_PATH_LIMIT 4096U
 #define SE_DOCUMENT_LIMIT (16U * 1024U * 1024U)
+#define SE_ATTACHMENT_LIMIT (64U * 1024U * 1024U)
 #define SE_PLAN_LIMIT (8U * 1024U * 1024U)
 #define SE_OUTPUT_LIMIT (64U * 1024U * 1024U)
 #define SE_HISTORY_LIMIT (64U * 1024U * 1024U)
@@ -21,6 +22,9 @@
 #define SE_SAVE_OK 0
 #define SE_SAVE_CONFLICT 1
 #define SE_SAVE_ERROR (-1)
+
+#define SE_ATTACHMENT_COLLISION_FAIL 0
+#define SE_ATTACHMENT_COLLISION_DEDUPLICATE 1
 
 typedef struct {
     size_t start;
@@ -74,6 +78,16 @@ typedef struct {
     int renamed;
 } se_rename_result;
 
+typedef struct {
+    char *attachment_id;
+    char source_sha256[SE_HASH_HEX_SIZE];
+    size_t source_bytes;
+    mode_t mode;
+    int collision;
+    int imported;
+    int deduplicated;
+} se_attachment_result;
+
 void se_document_init(se_document *document);
 void se_document_free(se_document *document);
 int se_document_open(se_document *document, const char *path,
@@ -97,6 +111,12 @@ int se_note_rename(const char *vault_path, const char *source_note_id,
                    int write_source, se_rename_result *result,
                    char *error, size_t error_size);
 void se_rename_result_free(se_rename_result *result);
+int se_attachment_import(const char *vault_path, const char *attachment_id,
+                         const unsigned char *content, size_t content_size,
+                         const char *expected_sha256, int collision,
+                         int write_source, se_attachment_result *result,
+                         char *error, size_t error_size);
+void se_attachment_result_free(se_attachment_result *result);
 int se_document_changed(const se_document *document);
 int se_document_sha256(const se_document *document,
                        char output[SE_HASH_HEX_SIZE]);
@@ -117,5 +137,6 @@ char *se_watch_json(const char *base_sha256, int timeout_ms, int changed,
                     size_t *size_out);
 char *se_create_json(const se_create_result *result, size_t *size_out);
 char *se_rename_json(const se_rename_result *result, size_t *size_out);
+char *se_attachment_json(const se_attachment_result *result, size_t *size_out);
 
 #endif

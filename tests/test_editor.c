@@ -359,6 +359,90 @@ int main(void) {
     se_rename_result_free(&renamed);
     assert_no_temporaries(root);
 
+    char attachments_directory[SE_PATH_LIMIT + 1U];
+    assert(snprintf(attachments_directory, sizeof(attachments_directory),
+                    "%s/attachments", root) > 0);
+    assert(mkdir(attachments_directory, 0700) == 0);
+    static const unsigned char attachment_content[] = {
+        0x00U, 0xffU, 0x89U, 'P', 'N', 'G', '\r', '\n', 0x00U
+    };
+    char attachment_hash[SE_HASH_HEX_SIZE];
+    assert(se_sha256(attachment_content, sizeof(attachment_content),
+                     attachment_hash) == 0);
+    se_attachment_result attachment;
+    assert(se_attachment_import(root, "attachments/diagram.bin",
+                                attachment_content, sizeof(attachment_content),
+                                NULL, SE_ATTACHMENT_COLLISION_FAIL, 0,
+                                &attachment, error, sizeof(error)) == SE_SAVE_OK);
+    assert(attachment.imported == 0 && attachment.deduplicated == 0
+           && attachment.mode == 0600
+           && attachment.source_bytes == sizeof(attachment_content)
+           && strcmp(attachment.source_sha256, attachment_hash) == 0);
+    char attachment_path[SE_PATH_LIMIT + 1U];
+    assert(snprintf(attachment_path, sizeof(attachment_path),
+                    "%s/diagram.bin", attachments_directory) > 0);
+    assert(access(attachment_path, F_OK) != 0 && errno == ENOENT);
+    se_attachment_result_free(&attachment);
+
+    assert(se_attachment_import(root, "attachments/diagram.bin",
+                                attachment_content, sizeof(attachment_content),
+                                attachment_hash, SE_ATTACHMENT_COLLISION_FAIL, 1,
+                                &attachment, error, sizeof(error)) == SE_SAVE_OK);
+    assert(attachment.imported == 1 && attachment.deduplicated == 0);
+    se_attachment_result_free(&attachment);
+    published = read_file(attachment_path, &published_size);
+    assert(published_size == sizeof(attachment_content)
+           && memcmp(published, attachment_content, published_size) == 0);
+    free(published);
+    assert(stat(attachment_path, &published_status) == 0
+           && (published_status.st_mode & 0777) == 0600
+           && published_status.st_nlink == 1);
+
+    assert(se_attachment_import(root, "attachments/diagram.bin",
+                                attachment_content, sizeof(attachment_content),
+                                attachment_hash,
+                                SE_ATTACHMENT_COLLISION_DEDUPLICATE, 1,
+                                &attachment, error, sizeof(error)) == SE_SAVE_OK);
+    assert(attachment.imported == 0 && attachment.deduplicated == 1);
+    se_attachment_result_free(&attachment);
+    static const unsigned char other_attachment[] = {0x01U, 0x02U, 0x03U};
+    char other_hash[SE_HASH_HEX_SIZE];
+    assert(se_sha256(other_attachment, sizeof(other_attachment), other_hash) == 0);
+    assert(se_attachment_import(root, "attachments/diagram.bin",
+                                other_attachment, sizeof(other_attachment),
+                                other_hash, SE_ATTACHMENT_COLLISION_DEDUPLICATE, 1,
+                                &attachment, error, sizeof(error))
+           == SE_SAVE_CONFLICT);
+    se_attachment_result_free(&attachment);
+    published = read_file(attachment_path, &published_size);
+    assert(published_size == sizeof(attachment_content)
+           && memcmp(published, attachment_content, published_size) == 0);
+    free(published);
+
+    const char *invalid_attachment_ids[] = {
+        "/absolute.bin", "../escape.bin", "a//b.bin", "./dot.bin",
+        ".hidden.bin", ".obsidian/data.bin", "note.md", "NOTE.MD", "trail.bin/"
+    };
+    for (size_t i = 0; i < sizeof(invalid_attachment_ids)
+                             / sizeof(invalid_attachment_ids[0]); i++) {
+        assert(se_attachment_import(root, invalid_attachment_ids[i],
+                                    attachment_content,
+                                    sizeof(attachment_content), attachment_hash,
+                                    SE_ATTACHMENT_COLLISION_FAIL, 1,
+                                    &attachment, error, sizeof(error))
+               == SE_SAVE_ERROR);
+        se_attachment_result_free(&attachment);
+    }
+    assert(se_attachment_import(root, "attachments/stale.bin",
+                                attachment_content, sizeof(attachment_content),
+                                zero_hash, SE_ATTACHMENT_COLLISION_FAIL, 1,
+                                &attachment, error, sizeof(error))
+           == SE_SAVE_CONFLICT);
+    se_attachment_result_free(&attachment);
+    assert_no_temporaries(root);
+    assert(unlink(attachment_path) == 0);
+    assert(rmdir(attachments_directory) == 0);
+
     assert(unlink(renamed_path) == 0);
     assert(unlink(path) == 0);
     assert(rmdir(root) == 0);

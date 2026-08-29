@@ -6,7 +6,7 @@ root=$(mktemp -d)
 trap 'rm -rf "$root"' EXIT
 chmod 0700 "$root"
 
-[[ $($binary --version) == 'synapse-editor 0.1.0-alpha.3' ]]
+[[ $($binary --version) == 'synapse-editor 0.1.0-alpha.4' ]]
 $binary --help | grep -Fq 'Lossless bounded UTF-8 source editing'
 
 source_file="$root/Knowledge Note.md"
@@ -535,6 +535,229 @@ LC_ALL=it_IT.UTF-8 $binary rename "$root" Locale-rename.md Locale-target.md \
   >"$root/rename-locale-it.json"
 cmp "$root/rename-locale-c.json" "$root/rename-locale-it.json"
 
+# Attachment import accepts bounded binary bytes, previews by default, requires
+# a source digest for writes, and publishes private files without replacement.
+mkdir -m 0700 "$root/attachments" "$root/attachment-source"
+python - "$root/attachment-source/diagram.bin" <<'PY'
+import sys
+open(sys.argv[1],'wb').write(b'\x00\xff\x89PNG\r\nopaque\x00payload')
+PY
+chmod 0600 "$root/attachment-source/diagram.bin"
+attachment_hash=$(sha256sum "$root/attachment-source/diagram.bin" | cut -d' ' -f1)
+$binary import-attachment "$root" attachments/diagram.bin \
+  --source-file "$root/attachment-source/diagram.bin" \
+  --source-sha256 "$attachment_hash" --collision fail --format json \
+  >"$root/attachment-preview.json"
+[[ ! -e $root/attachments/diagram.bin ]]
+$binary import-attachment "$root" attachments/diagram.bin \
+  --source-file "$root/attachment-source/diagram.bin" \
+  --source-sha256 "$attachment_hash" --collision fail --write --format json \
+  >"$root/attachment-written.json"
+python - "$root" "$root/attachment-source/diagram.bin" \
+         "$root/attachment-preview.json" "$root/attachment-written.json" <<'PY'
+import hashlib,json,os,stat,sys
+root,source,preview_path,written_path=sys.argv[1:]
+data=open(source,'rb').read(); preview=json.load(open(preview_path)); written=json.load(open(written_path))
+expected={'schema','attachmentId','sourceSha256','sourceBytes','mode','collision','imported','deduplicated'}
+assert set(preview)==expected and set(written)==expected
+assert preview['schema']==written['schema']=='synapse.editor.attachment-import/v1'
+assert preview['attachmentId']==written['attachmentId']=='attachments/diagram.bin'
+assert preview['sourceSha256']==written['sourceSha256']==hashlib.sha256(data).hexdigest()
+assert preview['sourceBytes']==written['sourceBytes']==len(data)
+assert preview['mode']==written['mode']==0o600 and preview['collision']==written['collision']=='fail'
+assert preview['imported'] is False and preview['deduplicated'] is False
+assert written['imported'] is True and written['deduplicated'] is False
+target=os.path.join(root,'attachments/diagram.bin')
+assert open(target,'rb').read()==data
+status=os.stat(target)
+assert stat.S_IMODE(status.st_mode)==0o600 and status.st_nlink==1
+assert os.path.realpath(root) not in open(written_path).read()
+PY
+! find "$root" -maxdepth 3 -name '.synapse-editor-*.tmp' | grep -q .
+
+# Deduplication succeeds only for an exact existing private one-link file;
+# fail policy and different bytes remain typed no-overwrite conflicts.
+$binary import-attachment "$root" attachments/diagram.bin \
+  --source-file "$root/attachment-source/diagram.bin" \
+  --source-sha256 "$attachment_hash" --collision deduplicate --write --format json \
+  >"$root/attachment-deduplicated.json"
+python - "$root/attachment-deduplicated.json" <<'PY'
+import json,sys
+value=json.load(open(sys.argv[1]))
+assert value['collision']=='deduplicate'
+assert value['imported'] is False and value['deduplicated'] is True
+PY
+set +e
+$binary import-attachment "$root" attachments/diagram.bin \
+  --source-file "$root/attachment-source/diagram.bin" \
+  --source-sha256 "$attachment_hash" --collision fail --write \
+  >"$root/attachment-conflict.out" 2>"$root/attachment-conflict.err"
+attachment_conflict_status=$?
+set -e
+[[ $attachment_conflict_status == 3 ]]
+grep -Fq 'conflict: attachment destination already exists' \
+  "$root/attachment-conflict.err"
+printf 'different bytes\n' >"$root/attachment-source/different.bin"
+chmod 0600 "$root/attachment-source/different.bin"
+different_hash=$(sha256sum "$root/attachment-source/different.bin" | cut -d' ' -f1)
+set +e
+$binary import-attachment "$root" attachments/diagram.bin \
+  --source-file "$root/attachment-source/different.bin" \
+  --source-sha256 "$different_hash" --collision deduplicate --write \
+  >/dev/null 2>"$root/attachment-different.err"
+attachment_different_status=$?
+set -e
+[[ $attachment_different_status == 3 ]]
+cmp "$root/attachment-source/diagram.bin" "$root/attachments/diagram.bin"
+cp "$root/attachment-source/diagram.bin" "$root/attachments/unsafe-mode.bin"
+chmod 0644 "$root/attachments/unsafe-mode.bin"
+ln -s diagram.bin "$root/attachments/existing-link.bin"
+cp "$root/attachment-source/diagram.bin" "$root/attachments/existing-hard.bin"
+ln "$root/attachments/existing-hard.bin" \
+   "$root/attachments/existing-hard-alias.bin"
+mkdir -m 0700 "$root/attachments/existing-directory.bin"
+for target in unsafe-mode.bin existing-link.bin existing-hard.bin \
+              existing-directory.bin; do
+  set +e
+  $binary import-attachment "$root" "attachments/$target" \
+    --source-file "$root/attachment-source/diagram.bin" \
+    --source-sha256 "$attachment_hash" --collision deduplicate --write \
+    >/dev/null 2>"$root/attachment-unsafe-existing.err"
+  attachment_unsafe_status=$?
+  set -e
+  [[ $attachment_unsafe_status == 3 ]]
+done
+rm "$root/attachments/unsafe-mode.bin" "$root/attachments/existing-link.bin" \
+   "$root/attachments/existing-hard.bin" \
+   "$root/attachments/existing-hard-alias.bin"
+rmdir "$root/attachments/existing-directory.bin"
+
+# Unsafe attachment identities, parents and source authorities fail closed.
+ln -s attachments "$root/attachments-link"
+mkdir -m 0700 "$root/.obsidian"
+for attachment in '../escape.bin' '/absolute.bin' 'a//b.bin' './dot.bin' \
+                  '.hidden.bin' '.obsidian/Hidden.bin' 'note.md' 'NOTE.MD' \
+                  'missing/Parent.bin' 'attachments-link/Escape.bin' \
+                  'trailing.bin/'; do
+  set +e
+  $binary import-attachment "$root" "$attachment" \
+    --source-file "$root/attachment-source/diagram.bin" \
+    --source-sha256 "$attachment_hash" --collision fail --write \
+    >/dev/null 2>"$root/attachment-invalid.err"
+  attachment_invalid_status=$?
+  set -e
+  [[ $attachment_invalid_status == 1 ]]
+done
+[[ ! -e $root/escape.bin && ! -e /absolute.bin \
+   && ! -e $root/.hidden.bin && ! -e $root/.obsidian/Hidden.bin ]]
+rm "$root/attachments-link"
+rmdir "$root/.obsidian"
+mkdir -m 0700 "$root/public-attachments"
+chmod 0777 "$root/public-attachments"
+if $binary import-attachment "$root" public-attachments/Public.bin \
+   --source-file "$root/attachment-source/diagram.bin" \
+   --source-sha256 "$attachment_hash" --collision fail --write \
+   >/dev/null 2>&1; then
+  echo 'imported attachment into an unsafe parent' >&2; exit 1
+fi
+chmod 0700 "$root/public-attachments"
+rmdir "$root/public-attachments"
+set +e
+$binary import-attachment "$root" attachments/stale.bin \
+  --source-file "$root/attachment-source/diagram.bin" \
+  --source-sha256 "$(printf '%064d' 0)" --collision fail --write \
+  >/dev/null 2>"$root/attachment-stale.err"
+attachment_stale_status=$?
+set -e
+[[ $attachment_stale_status == 3 ]]
+ln -s diagram.bin "$root/attachment-source/source-link"
+ln "$root/attachment-source/diagram.bin" "$root/attachment-source/source-hardlink"
+for source in "$root/attachment-source/source-link" \
+              "$root/attachment-source/diagram.bin"; do
+  if $binary import-attachment "$root" attachments/rejected.bin \
+     --source-file "$source" --source-sha256 "$attachment_hash" \
+     --collision fail --write >/dev/null 2>&1; then
+    echo "accepted unsafe attachment source: $source" >&2; exit 1
+  fi
+done
+rm "$root/attachment-source/source-link" \
+   "$root/attachment-source/source-hardlink"
+chmod 0777 "$root/attachment-source"
+if $binary import-attachment "$root" attachments/public-source.bin \
+   --source-file "$root/attachment-source/diagram.bin" \
+   --source-sha256 "$attachment_hash" --collision fail --write \
+   >/dev/null 2>&1; then
+  echo 'accepted attachment source in an unsafe parent' >&2; exit 1
+fi
+chmod 0700 "$root/attachment-source"
+truncate -s $((64 * 1024 * 1024 + 1)) "$root/attachment-source/oversize.bin"
+if $binary import-attachment "$root" attachments/oversize.bin \
+   --source-file "$root/attachment-source/oversize.bin" \
+   --source-sha256 "$attachment_hash" --collision fail --write \
+   >/dev/null 2>&1; then
+  echo 'accepted oversized attachment source' >&2; exit 1
+fi
+
+hostile_attachment='attachment;touch ATTACHMENT_PWNED.bin'
+$binary import-attachment "$root" "$hostile_attachment" \
+  --source-file "$root/attachment-source/diagram.bin" \
+  --source-sha256 "$attachment_hash" --collision fail --write --format json \
+  >"$root/attachment-hostile.json"
+[[ -f "$root/$hostile_attachment" && ! -e ATTACHMENT_PWNED \
+   && ! -e "$root/ATTACHMENT_PWNED" ]]
+
+# Concurrent fail-policy imports have one winner. Concurrent deduplicate imports
+# of identical bytes converge without overwrite or temporary artifacts.
+for sequence in 1 2 3 4 5 6 7 8 9 10; do
+  rm -f "$root/attachments/Race.bin"
+  $binary import-attachment "$root" attachments/Race.bin \
+    --source-file "$root/attachment-source/diagram.bin" \
+    --source-sha256 "$attachment_hash" --collision fail --write \
+    >"$root/attachment-race-a.out" 2>"$root/attachment-race-a.err" & first_pid=$!
+  $binary import-attachment "$root" attachments/Race.bin \
+    --source-file "$root/attachment-source/diagram.bin" \
+    --source-sha256 "$attachment_hash" --collision fail --write \
+    >"$root/attachment-race-b.out" 2>"$root/attachment-race-b.err" & second_pid=$!
+  set +e
+  wait "$first_pid"; first_status=$?
+  wait "$second_pid"; second_status=$?
+  set -e
+  if ! { [[ $first_status == 0 && $second_status == 3 ]] \
+          || [[ $first_status == 3 && $second_status == 0 ]]; }; then
+    echo "attachment fail-race statuses: $first_status $second_status" >&2; exit 1
+  fi
+  cmp "$root/attachment-source/diagram.bin" "$root/attachments/Race.bin"
+  rm "$root/attachments/Race.bin"
+  $binary import-attachment "$root" attachments/Race.bin \
+    --source-file "$root/attachment-source/diagram.bin" \
+    --source-sha256 "$attachment_hash" --collision deduplicate --write \
+    --format json >"$root/attachment-dedup-a.out" \
+    2>"$root/attachment-dedup-a.err" & first_pid=$!
+  $binary import-attachment "$root" attachments/Race.bin \
+    --source-file "$root/attachment-source/diagram.bin" \
+    --source-sha256 "$attachment_hash" --collision deduplicate --write \
+    --format json >"$root/attachment-dedup-b.out" \
+    2>"$root/attachment-dedup-b.err" & second_pid=$!
+  wait "$first_pid"; wait "$second_pid"
+  python - "$root/attachment-dedup-a.out" \
+           "$root/attachment-dedup-b.out" <<'PY'
+import json,sys
+values=[json.load(open(path)) for path in sys.argv[1:]]
+assert sum(v['imported'] for v in values)==1
+assert sum(v['deduplicated'] for v in values)==1
+PY
+  cmp "$root/attachment-source/diagram.bin" "$root/attachments/Race.bin"
+  ! find "$root" -maxdepth 3 -name '.synapse-editor-*.tmp' | grep -q .
+done
+
+LC_ALL=C.UTF-8 $binary import-attachment "$root" attachments/locale.bin \
+  --source-file "$root/attachment-source/diagram.bin" --collision fail \
+  --format json >"$root/attachment-locale-c.json"
+LC_ALL=it_IT.UTF-8 $binary import-attachment "$root" attachments/locale.bin \
+  --source-file "$root/attachment-source/diagram.bin" --collision fail \
+  --format json >"$root/attachment-locale-it.json"
+cmp "$root/attachment-locale-c.json" "$root/attachment-locale-it.json"
+
 # Exact contracts reject unknown operations, extra fields and plan symlinks.
 python - "$source_file" "$root/invalid-plan.json" "$root/extra-plan.json" <<'PY'
 import hashlib,json,sys
@@ -626,9 +849,25 @@ $binary rename "$root" Locale-rename.md Locale-target.md \
   --base-sha256 "$locale_rename_hash" --base-sha256 "$locale_rename_hash" \
   >/dev/null 2>&1
 rename_hash_status=$?
+$binary import-attachment "$root" attachments/usage.bin \
+  --source-file "$root/attachment-source/diagram.bin" --collision fail \
+  --write >/dev/null 2>&1
+attachment_missing_hash_status=$?
+$binary import-attachment "$root" attachments/usage.bin \
+  --source-file "$root/attachment-source/diagram.bin" \
+  --source-sha256 "$attachment_hash" --collision fail --collision deduplicate \
+  >/dev/null 2>&1
+attachment_collision_status=$?
+$binary import-attachment "$root" attachments/usage.bin \
+  --source-file "$root/attachment-source/diagram.bin" \
+  --source-file "$root/attachment-source/diagram.bin" --collision fail \
+  >/dev/null 2>&1
+attachment_source_status=$?
 set -e
 [[ $inspect_status == 2 && $apply_status == 2 && $watch_status == 2 \
    && $create_write_status == 2 && $create_content_status == 2 \
-   && $rename_write_status == 2 && $rename_hash_status == 2 ]]
+   && $rename_write_status == 2 && $rename_hash_status == 2 \
+   && $attachment_missing_hash_status == 2 \
+   && $attachment_collision_status == 2 && $attachment_source_status == 2 ]]
 
 echo 'synapse-editor CLI tests: PASS'

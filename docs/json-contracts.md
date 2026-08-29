@@ -90,6 +90,39 @@ overwrite when possible and otherwise fail as uncertain I/O errors. No success
 contract is emitted for an ambiguous state. Rename does not inspect or rewrite
 backlinks, aliases, frontmatter or any other note.
 
+## `synapse.editor.attachment-import/v1`
+
+`import-attachment VAULT ATTACHMENT_ID --source-file FILE --collision POLICY`
+validates an import without mutation. `POLICY` is exactly `fail` or
+`deduplicate`. Preview may omit `--source-sha256`; explicit `--write` requires a
+lowercase digest matching the exact local source bytes. The result contains
+exactly:
+
+- `schema`: exact value `synapse.editor.attachment-import/v1`;
+- `attachmentId`: validated non-hidden vault-relative non-Markdown identity;
+- `sourceSha256`: lowercase SHA-256 of the exact source bytes;
+- `sourceBytes`: byte count from zero through 64 MiB;
+- `mode`: integer `384` (`0600`);
+- `collision`: exact requested policy;
+- `imported`: true only after exclusive publication, verification, parent
+  rebinding and directory sync;
+- `deduplicated`: true only when a pre-existing or concurrently published
+  private one-link regular file has exactly the requested size and SHA-256.
+
+`imported` and `deduplicated` cannot both be true. A normal preview of an absent
+destination has both false. A `deduplicate` preview may return
+`deduplicated=true` when the exact attachment is already present.
+
+The attachment parent must already exist beneath the descriptor-opened vault.
+IDs follow the create path profile but may not end in `.md` under any case. The
+source is a current-user-owned one-link regular file in a safe non-symlink path;
+binary bytes including NUL are valid. `fail` rejects every existing entry.
+`deduplicate` rejects different bytes and every symlink, hardlink, special file,
+unsafe mode or foreign entry. Neither policy overwrites. The command performs no
+network access and no Markdown mutation. Usage errors exit 2, typed source or
+collision conflicts exit 3, and I/O or ambiguous post-publication failures exit
+1 without a success receipt.
+
 ## `synapse.editor.watch/v1`
 
 Successful bounded watcher result containing exactly:

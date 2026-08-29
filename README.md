@@ -13,6 +13,8 @@ synapse-editor create /path/to/vault 'New note.md' --content-file initial.md --f
 synapse-editor create /path/to/vault 'New note.md' --content-file initial.md --write --format json
 synapse-editor rename /path/to/vault 'Old note.md' 'folder/New note.md' --base-sha256 HASH --format json
 synapse-editor rename /path/to/vault 'Old note.md' 'folder/New note.md' --base-sha256 HASH --write --format json
+synapse-editor import-attachment /path/to/vault 'assets/diagram.png' --source-file diagram.png --collision fail --format json
+synapse-editor import-attachment /path/to/vault 'assets/diagram.png' --source-file diagram.png --source-sha256 HASH --collision fail --write --format json
 synapse-editor watch Note.md --base-sha256 HASH --timeout-ms 1000 --format json
 ```
 
@@ -30,6 +32,14 @@ bytes from a separately verified owned regular file, and publishes with
 default. Explicit `--write` moves the same verified inode to a distinct safe
 vault-relative `.md` identity with `RENAME_NOREPLACE`. The destination parent
 must already exist. The command never rewrites backlinks or any other note.
+
+`import-attachment` copies at most 64 MiB of arbitrary local binary bytes to a
+safe non-Markdown vault-relative identity. Preview may calculate the digest;
+`--write` requires that digest as `--source-sha256`. The required collision
+policy is either `fail` or `deduplicate`. Neither policy overwrites: deduplication
+succeeds only when an existing private one-link regular file has exactly the
+requested bytes. The parent must already exist. Import never downloads remote
+content and never inserts a Markdown reference.
 
 ## Plan example
 
@@ -79,9 +89,18 @@ to the configured vault path before and after publication. The destination
 cannot exist. Failed post-publication verification attempts a no-replace rollback
 and never reports success for an ambiguous state.
 
+Attachment import reads a separately verified current-user-owned one-link source
+into a bounded buffer, binds the request to its SHA-256, and writes a mode-`0600`
+private same-parent temporary. File sync, parent rebinding,
+`RENAME_NOREPLACE`, destination hash verification and directory sync precede an
+`imported=true` receipt. A failed post-publication check removes only the proven
+created inode. A concurrent identical importer can return `deduplicated=true`;
+a different or unsafe existing entry remains a typed conflict.
+
 ## Safe profile
 
 - Source document or initial create content: at most 16 MiB of valid non-NUL UTF-8.
+- Local attachment source: at most 64 MiB of arbitrary binary bytes.
 - Plan: at most 8 MiB and 4,096 exact operations.
 - Combined undo/redo payload: at most 64 MiB.
 - JSON output: at most 64 MiB.
@@ -96,6 +115,9 @@ and never reports success for an ambiguous state.
 - Rename preserves the source inode, mode, bytes and extended attributes; source
   and destination IDs must be distinct safe relative `.md` paths.
 - Rename never edits backlinks, frontmatter, aliases or any other Markdown file.
+- Attachment IDs have at most 64 non-hidden components and may not end in `.md`;
+  imported files are mode `0600` and never replace any entry.
+- Attachment import performs no network request and no implicit Markdown edit.
 - Human output is deterministic `en_US`; JSON is locale-neutral.
 
 ## Boundary
@@ -107,5 +129,5 @@ conflict detection, watching and atomic publication.
 
 Only synthetic copies were written during qualification. Long-lived
 multi-document sessions, formatting commands, backlink rewrite transactions,
-collaborative merging, attachment import, packaging and Synapse OS composition
-remain later gates.
+collaborative merging, remote attachment acquisition, packaging and Synapse OS
+composition remain later gates.

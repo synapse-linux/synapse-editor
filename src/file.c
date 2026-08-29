@@ -74,6 +74,36 @@ static int markdown_note_id(const char *value) {
            && (d == 'd' || d == 'D');
 }
 
+static int attachment_id(const char *value) {
+    size_t size = value ? strlen(value) : 0;
+    if (size == 0 || value[0] == '/' || value[size - 1U] == '/'
+        || size > SE_PATH_LIMIT
+        || !se_utf8_valid((const unsigned char *)value, size)) return 0;
+    unsigned depth = 0;
+    const char *component = value;
+    for (const char *cursor = value;; cursor++) {
+        if (*cursor != '/' && *cursor != '\0') continue;
+        size_t component_size = (size_t)(cursor - component);
+        if (component_size == 0 || component_size > SE_PATH_LIMIT
+            || ++depth > SE_MAX_PATH_DEPTH) return 0;
+        char *copy = malloc(component_size + 1U);
+        if (!copy) return 0;
+        memcpy(copy, component, component_size);
+        copy[component_size] = '\0';
+        int valid = copy[0] != '.' && safe_component(copy);
+        free(copy);
+        if (!valid) return 0;
+        if (*cursor == '\0') break;
+        component = cursor + 1U;
+    }
+    if (size >= 3U && value[size - 3U] == '.') {
+        unsigned char m = (unsigned char)value[size - 2U];
+        unsigned char d = (unsigned char)value[size - 1U];
+        if ((m == 'm' || m == 'M') && (d == 'd' || d == 'D')) return 0;
+    }
+    return 1;
+}
+
 static int open_directory_path(const char *path, int *directory_out,
                                char *error, size_t error_size) {
     if (!path || !path[0] || strlen(path) > SE_PATH_LIMIT
@@ -183,6 +213,62 @@ static int open_note_parent(int vault, const char *note_id,
     return 0;
 }
 
+static int open_attachment_parent(int vault, const char *object_id,
+                                  int *directory_out, char **name_out,
+                                  char *error, size_t error_size) {
+    if (!attachment_id(object_id)) {
+        set_error(error, error_size,
+                  "attachment ID must be a safe relative non-Markdown path");
+        return -1;
+    }
+    char *path = strdup(object_id);
+    if (!path) {
+        set_error(error, error_size, "cannot allocate bounded attachment ID");
+        return -1;
+    }
+    char *slash = strrchr(path, '/');
+    char *name = strdup(slash ? slash + 1U : path);
+    if (!name) {
+        free(path);
+        set_error(error, error_size, "cannot allocate bounded attachment name");
+        return -1;
+    }
+    if (slash) *slash = '\0';
+    int directory = fcntl(vault, F_DUPFD_CLOEXEC, 3);
+    if (directory < 0) {
+        free(path); free(name);
+        set_error(error, error_size, "cannot duplicate vault descriptor");
+        return -1;
+    }
+    if (slash) {
+        char *save = NULL;
+        for (char *component = strtok_r(path, "/", &save); component;
+             component = strtok_r(NULL, "/", &save)) {
+            int child = openat(directory, component,
+                               O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW);
+            if (child < 0 || !owned_safe_directory(child)) {
+                if (child >= 0) close(child);
+                close(directory); free(path); free(name);
+                set_error(error, error_size,
+                          "attachment parent must exist, be owned and contain no symlink");
+                return -1;
+            }
+            close(directory);
+            directory = child;
+        }
+    }
+    free(path);
+    if (!owned_safe_directory(directory)) {
+        close(directory); free(name);
+        set_error(error, error_size,
+                  "attachment parent must be owned and not group/world writable");
+        return -1;
+    }
+    *directory_out = directory;
+    *name_out = name;
+    return 0;
+}
+
 static int note_parent_matches_path(const char *vault_path,
                                     const char *note_id, int expected) {
     int vault = -1;
@@ -192,6 +278,32 @@ static int note_parent_matches_path(const char *vault_path,
     if (open_directory_path(vault_path, &vault, ignored, sizeof(ignored)) != 0
         || open_note_parent(vault, note_id, &observed, &name,
                             ignored, sizeof(ignored)) != 0) {
+        if (vault >= 0) close(vault);
+        if (observed >= 0) close(observed);
+        free(name);
+        return 0;
+    }
+    struct stat expected_status;
+    struct stat observed_status;
+    int matches = fstat(expected, &expected_status) == 0
+                  && fstat(observed, &observed_status) == 0
+                  && expected_status.st_dev == observed_status.st_dev
+                  && expected_status.st_ino == observed_status.st_ino;
+    close(observed);
+    close(vault);
+    free(name);
+    return matches;
+}
+
+static int attachment_parent_matches_path(const char *vault_path,
+                                          const char *object_id, int expected) {
+    int vault = -1;
+    int observed = -1;
+    char *name = NULL;
+    char ignored[64] = {0};
+    if (open_directory_path(vault_path, &vault, ignored, sizeof(ignored)) != 0
+        || open_attachment_parent(vault, object_id, &observed, &name,
+                                  ignored, sizeof(ignored)) != 0) {
         if (vault >= 0) close(vault);
         if (observed >= 0) close(observed);
         free(name);
@@ -1060,6 +1172,275 @@ static int valid_lower_sha256(const char *value) {
         if (!((value[i] >= '0' && value[i] <= '9')
               || (value[i] >= 'a' && value[i] <= 'f'))) return 0;
     return 1;
+}
+
+void se_attachment_result_free(se_attachment_result *result) {
+    if (!result) return;
+    free(result->attachment_id);
+    memset(result, 0, sizeof(*result));
+}
+
+static int existing_attachment_matches(int directory, const char *name,
+                                       const char *expected_hash,
+                                       size_t expected_size,
+                                       int sync_content) {
+    int file = -1;
+    struct stat status;
+    unsigned char *data = NULL;
+    size_t size = 0;
+    char ignored[128] = {0};
+    if (open_regular_at(directory, name, SE_ATTACHMENT_LIMIT,
+                        &file, &status, ignored, sizeof(ignored)) != 0
+        || (status.st_mode & 0777) != 0600
+        || read_fd_all(file, &status, SE_ATTACHMENT_LIMIT,
+                       &data, &size, ignored, sizeof(ignored)) != 0) {
+        if (file >= 0) close(file);
+        free(data);
+        return 0;
+    }
+    char hash[SE_HASH_HEX_SIZE];
+    int matches = size == expected_size && se_sha256(data, size, hash) == 0
+                  && strcmp(hash, expected_hash) == 0;
+    struct stat current;
+    if (matches && sync_content && fsync(file) != 0) matches = 0;
+    if (matches
+        && (fstatat(directory, name, &current, AT_SYMLINK_NOFOLLOW) != 0
+            || current.st_dev != status.st_dev
+            || current.st_ino != status.st_ino)) matches = 0;
+    free(data);
+    close(file);
+    return matches;
+}
+
+static int verify_imported_attachment(int directory, const char *name,
+                                      const struct stat *created,
+                                      const char *expected_hash,
+                                      size_t expected_size,
+                                      char *error, size_t error_size) {
+    int file = -1;
+    struct stat status;
+    unsigned char *data = NULL;
+    size_t size = 0;
+    if (open_regular_at(directory, name, SE_ATTACHMENT_LIMIT,
+                        &file, &status, error, error_size) != 0
+        || status.st_dev != created->st_dev || status.st_ino != created->st_ino
+        || (status.st_mode & 0777) != 0600
+        || read_fd_all(file, &status, SE_ATTACHMENT_LIMIT,
+                       &data, &size, error, error_size) != 0) {
+        if (file >= 0) close(file);
+        free(data);
+        set_error(error, error_size,
+                  "cannot verify exclusively imported attachment");
+        return -1;
+    }
+    char hash[SE_HASH_HEX_SIZE];
+    int valid = size == expected_size && se_sha256(data, size, hash) == 0
+                && strcmp(hash, expected_hash) == 0;
+    free(data);
+    close(file);
+    if (!valid) {
+        set_error(error, error_size,
+                  "imported attachment content verification failed");
+        return -1;
+    }
+    return 0;
+}
+
+int se_attachment_import(const char *vault_path, const char *object_id,
+                         const unsigned char *content, size_t content_size,
+                         const char *expected_sha256, int collision,
+                         int write_source, se_attachment_result *result,
+                         char *error, size_t error_size) {
+    if (result) memset(result, 0, sizeof(*result));
+    if (!result || (!content && content_size)
+        || content_size > SE_ATTACHMENT_LIMIT
+        || (expected_sha256 && !valid_lower_sha256(expected_sha256))
+        || (write_source && !expected_sha256)
+        || (collision != SE_ATTACHMENT_COLLISION_FAIL
+            && collision != SE_ATTACHMENT_COLLISION_DEDUPLICATE)
+        || (write_source != 0 && write_source != 1)) {
+        set_error(error, error_size,
+                  "attachment import request is invalid or exceeds bound");
+        return SE_SAVE_ERROR;
+    }
+    if (!attachment_id(object_id)) {
+        set_error(error, error_size,
+                  "attachment ID must be a safe relative non-Markdown path");
+        return SE_SAVE_ERROR;
+    }
+    result->attachment_id = strdup(object_id);
+    result->source_bytes = content_size;
+    result->mode = 0600;
+    result->collision = collision;
+    if (!result->attachment_id
+        || se_sha256(content, content_size, result->source_sha256) != 0) {
+        se_attachment_result_free(result);
+        set_error(error, error_size,
+                  "cannot allocate or hash attachment import request");
+        return SE_SAVE_ERROR;
+    }
+    if (expected_sha256
+        && strcmp(expected_sha256, result->source_sha256) != 0) {
+        set_error(error, error_size,
+                  "conflict: source SHA-256 does not match attachment base");
+        return SE_SAVE_CONFLICT;
+    }
+
+    int vault = -1;
+    int directory = -1;
+    char *name = NULL;
+    int outcome = SE_SAVE_ERROR;
+    if (open_directory_path(vault_path, &vault, error, error_size) != 0
+        || open_attachment_parent(vault, object_id, &directory, &name,
+                                  error, error_size) != 0) goto cleanup;
+    close(vault);
+    vault = -1;
+
+    struct stat existing;
+    if (fstatat(directory, name, &existing, AT_SYMLINK_NOFOLLOW) == 0) {
+        if (collision == SE_ATTACHMENT_COLLISION_DEDUPLICATE
+            && attachment_parent_matches_path(vault_path, object_id, directory)
+            && existing_attachment_matches(directory, name,
+                                           result->source_sha256,
+                                           result->source_bytes, write_source)
+            && (!write_source || fsync(directory) == 0)
+            && attachment_parent_matches_path(vault_path, object_id, directory)
+            && existing_attachment_matches(directory, name,
+                                           result->source_sha256,
+                                           result->source_bytes, 0)) {
+            result->deduplicated = 1;
+            outcome = SE_SAVE_OK;
+        } else {
+            set_error(error, error_size,
+                      "conflict: attachment destination already exists");
+            outcome = SE_SAVE_CONFLICT;
+        }
+        goto cleanup;
+    }
+    if (errno != ENOENT) {
+        set_error(error, error_size,
+                  "cannot verify exclusive attachment destination");
+        goto cleanup;
+    }
+    if (!owned_safe_directory(directory)
+        || !attachment_parent_matches_path(vault_path, object_id, directory)) {
+        set_error(error, error_size,
+                  "conflict: attachment parent identity or permissions changed");
+        outcome = SE_SAVE_CONFLICT;
+        goto cleanup;
+    }
+    if (!write_source) {
+        outcome = SE_SAVE_OK;
+        goto cleanup;
+    }
+
+    char temporary[96] = {0};
+    int file = create_temporary(directory, temporary, error, error_size);
+    if (file < 0) goto cleanup;
+    int prepare_error = 0;
+    errno = 0;
+    if (write_all(file, content, content_size) != 0)
+        prepare_error = errno ? errno : EIO;
+    errno = 0;
+    if (!prepare_error && fchmod(file, 0600) != 0)
+        prepare_error = errno ? errno : EIO;
+    errno = 0;
+    if (!prepare_error && fsync(file) != 0)
+        prepare_error = errno ? errno : EIO;
+    struct stat created;
+    if (!prepare_error && fstat(file, &created) != 0)
+        prepare_error = errno ? errno : EIO;
+    errno = 0;
+    if (close(file) != 0 && !prepare_error)
+        prepare_error = errno ? errno : EIO;
+    if (prepare_error) {
+        (void)unlinkat(directory, temporary, 0);
+        errno = prepare_error;
+        set_error(error, error_size,
+                  "cannot prepare exclusive attachment publication");
+        goto cleanup;
+    }
+    if (!owned_safe_directory(directory)
+        || !attachment_parent_matches_path(vault_path, object_id, directory)) {
+        (void)unlinkat(directory, temporary, 0);
+        set_error(error, error_size,
+                  "conflict: attachment parent identity or permissions changed");
+        outcome = SE_SAVE_CONFLICT;
+        goto cleanup;
+    }
+    if (publish_new_name(directory, temporary, name) != 0) {
+        int saved = errno;
+        (void)unlinkat(directory, temporary, 0);
+        if (saved == EEXIST
+            && collision == SE_ATTACHMENT_COLLISION_DEDUPLICATE
+            && attachment_parent_matches_path(vault_path, object_id, directory)
+            && existing_attachment_matches(directory, name,
+                                           result->source_sha256,
+                                           result->source_bytes, 1)
+            && fsync(directory) == 0
+            && attachment_parent_matches_path(vault_path, object_id, directory)
+            && existing_attachment_matches(directory, name,
+                                           result->source_sha256,
+                                           result->source_bytes, 0)) {
+            result->deduplicated = 1;
+            outcome = SE_SAVE_OK;
+            goto cleanup;
+        }
+        if (saved == EEXIST) {
+            set_error(error, error_size,
+                      "conflict: attachment destination already exists");
+            outcome = SE_SAVE_CONFLICT;
+        } else {
+            errno = saved;
+            set_error(error, error_size,
+                      "exclusive atomic attachment import is unavailable; attachment was not published");
+        }
+        goto cleanup;
+    }
+    if (verify_imported_attachment(directory, name, &created,
+                                   result->source_sha256, result->source_bytes,
+                                   error, error_size) != 0) {
+        int rolled_back = remove_created_inode(directory, name, &created);
+        set_error(error, error_size, rolled_back == 0
+                  ? "attachment verification failed and was rolled back"
+                  : "attachment verification failed; recovery may be required");
+        goto cleanup;
+    }
+    if (!attachment_parent_matches_path(vault_path, object_id, directory)) {
+        int rolled_back = remove_created_inode(directory, name, &created);
+        set_error(error, error_size, rolled_back == 0
+                  ? "conflict: attachment parent moved; import was rolled back"
+                  : "attachment parent moved after import; recovery may be required");
+        outcome = rolled_back == 0 ? SE_SAVE_CONFLICT : SE_SAVE_ERROR;
+        goto cleanup;
+    }
+    if (fsync(directory) != 0) {
+        int rolled_back = remove_created_inode(directory, name, &created);
+        set_error(error, error_size, rolled_back == 0
+                  ? "directory sync failed and attachment import was rolled back"
+                  : "directory sync failed after attachment import; recovery may be required");
+        goto cleanup;
+    }
+    if (!attachment_parent_matches_path(vault_path, object_id, directory)
+        || verify_imported_attachment(directory, name, &created,
+                                      result->source_sha256,
+                                      result->source_bytes,
+                                      error, error_size) != 0) {
+        int rolled_back = remove_created_inode(directory, name, &created);
+        set_error(error, error_size, rolled_back == 0
+                  ? "conflict: attachment postcondition changed and was rolled back"
+                  : "attachment postcondition changed; recovery may be required");
+        outcome = rolled_back == 0 ? SE_SAVE_CONFLICT : SE_SAVE_ERROR;
+        goto cleanup;
+    }
+    result->imported = 1;
+    outcome = SE_SAVE_OK;
+
+cleanup:
+    if (directory >= 0) close(directory);
+    if (vault >= 0) close(vault);
+    free(name);
+    return outcome;
 }
 
 static int rename_name_noreplace(int source_directory, const char *source_name,

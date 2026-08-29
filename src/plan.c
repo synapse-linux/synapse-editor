@@ -255,6 +255,37 @@ char *se_rename_json(const se_rename_result *result, size_t *size_out) {
     return serialize(root, size_out);
 }
 
+char *se_attachment_json(const se_attachment_result *result, size_t *size_out) {
+    if (!result || !result->attachment_id
+        || !valid_sha256(result->source_sha256)
+        || result->source_bytes > SE_ATTACHMENT_LIMIT || result->mode != 0600
+        || (result->collision != SE_ATTACHMENT_COLLISION_FAIL
+            && result->collision != SE_ATTACHMENT_COLLISION_DEDUPLICATE)
+        || (result->imported != 0 && result->imported != 1)
+        || (result->deduplicated != 0 && result->deduplicated != 1)
+        || (result->imported && result->deduplicated)) return NULL;
+    json_object *root = json_object_new_object();
+    if (!root) return NULL;
+    json_object_object_add(root, "schema", json_object_new_string(
+        "synapse.editor.attachment-import/v1"));
+    json_object_object_add(root, "attachmentId",
+                           json_object_new_string(result->attachment_id));
+    json_object_object_add(root, "sourceSha256",
+                           json_object_new_string(result->source_sha256));
+    json_object_object_add(root, "sourceBytes",
+                           json_object_new_int64((int64_t)result->source_bytes));
+    json_object_object_add(root, "mode",
+                           json_object_new_int((int)result->mode));
+    json_object_object_add(root, "collision", json_object_new_string(
+        result->collision == SE_ATTACHMENT_COLLISION_DEDUPLICATE
+            ? "deduplicate" : "fail"));
+    json_object_object_add(root, "imported",
+                           json_object_new_boolean(result->imported));
+    json_object_object_add(root, "deduplicated",
+                           json_object_new_boolean(result->deduplicated));
+    return serialize(root, size_out);
+}
+
 char *se_result_json(const se_document *document, const se_plan_stats *stats,
                      int wrote, size_t *size_out) {
     if (!document || !document->data || !stats) return NULL;

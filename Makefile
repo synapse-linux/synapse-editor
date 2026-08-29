@@ -6,7 +6,7 @@ PREFIX ?= /usr
 BINDIR ?= $(PREFIX)/bin
 DATADIR ?= $(PREFIX)/share
 BUILD_DIR ?= build
-VERSION := 0.1.0-alpha.3
+VERSION := 0.1.0-alpha.4
 
 BASE_CPPFLAGS = -D_FORTIFY_SOURCE=3 -DSYNAPSE_EDITOR_VERSION='"$(VERSION)"'
 BASE_CFLAGS = -O2 -g -std=c17 -Wall -Wextra -Wpedantic -Werror -fstack-protector-strong -fPIE -march=x86-64 -mtune=generic
@@ -51,6 +51,7 @@ test: $(TARGET) $(UNIT_TARGET)
 	./tests/run.sh "$(abspath $(TARGET))"
 	$(PYTHON) tests/test_create_random.py "$(abspath $(TARGET))"
 	$(PYTHON) tests/test_rename_random.py "$(abspath $(TARGET))"
+	$(PYTHON) tests/test_attachment_random.py "$(abspath $(TARGET))"
 
 install: $(TARGET)
 	install -D -m 0755 "$(TARGET)" "$(DESTDIR)$(BINDIR)/synapse-editor"
