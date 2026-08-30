@@ -15,6 +15,10 @@
   rollback itself fails, preserve the only surviving original as a recovery file.
 - Markdown parsing and semantic transformations belong to Synapse Doc. This
   component edits raw source ranges and must not normalize Markdown.
+- Multi-file backlink plans require exact per-file SHA-256/byte counts, ordered
+  non-overlapping source ranges and exact preimages. Stage every result before
+  publication, retain every original during exchange, and roll back all handled
+  failures without reporting partial success.
 - Human CLI output is deterministic `en_US`; JSON identifiers are locale-neutral.
 - Pass strict GCC/Clang, ASan/UBSan, analyzer, concurrency/conflict, hostile path,
   reproducibility, hardening and x86-64-baseline gates before packaging.

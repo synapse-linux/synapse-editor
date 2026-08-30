@@ -13,6 +13,8 @@ synapse-editor create /path/to/vault 'New note.md' --content-file initial.md --f
 synapse-editor create /path/to/vault 'New note.md' --content-file initial.md --write --format json
 synapse-editor rename /path/to/vault 'Old note.md' 'folder/New note.md' --base-sha256 HASH --format json
 synapse-editor rename /path/to/vault 'Old note.md' 'folder/New note.md' --base-sha256 HASH --write --format json
+synapse-editor rewrite-backlinks /path/to/vault --plan backlink-transaction.json --format json
+synapse-editor rewrite-backlinks /path/to/vault --plan backlink-transaction.json --write --format json
 synapse-editor import-attachment /path/to/vault 'assets/diagram.png' --source-file diagram.png --collision fail --format json
 synapse-editor import-attachment /path/to/vault 'assets/diagram.png' --source-file diagram.png --source-sha256 HASH --collision fail --write --format json
 synapse-editor watch Note.md --base-sha256 HASH --timeout-ms 1000 --format json
@@ -32,6 +34,17 @@ bytes from a separately verified owned regular file, and publishes with
 default. Explicit `--write` moves the same verified inode to a distinct safe
 vault-relative `.md` identity with `RENAME_NOREPLACE`. The destination parent
 must already exist. The command never rewrites backlinks or any other note.
+
+`rewrite-backlinks` previews or publishes one CAS-bound transaction spanning up
+to 1,024 Markdown files, 4,096 replacements and 64 MiB of aggregate source and
+result bytes. Each operation carries an exact source range and preimage produced
+by Synapse Doc. Every file is loaded and staged before publication. A
+non-blocking exclusive vault lock serializes competing backlink transactions;
+other writers remain subject to the per-file CAS checks. Explicit `--write`
+retains every original as a private same-directory preimage while
+exchanging the new files; a handled conflict or publication failure rolls all
+exchanged files back in reverse order. The command never parses Markdown or
+renames the note namespace.
 
 `import-attachment` copies at most 64 MiB of arbitrary local binary bytes to a
 safe non-Markdown vault-relative identity. Preview may calculate the digest;
@@ -89,6 +102,15 @@ to the configured vault path before and after publication. The destination
 cannot exist. Failed post-publication verification attempts a no-replace rollback
 and never reports success for an ambiguous state.
 
+Backlink rewrite opens every plan file descriptor-relative beneath the same
+vault, validates its source hash, byte count, UTF-8 boundaries and exact
+preimages, and builds all lossless result buffers before creating temporaries.
+It then revalidates all CAS bases, exchanges each staged result while retaining
+the original inode, verifies every visible result and syncs every parent. A
+handled failure rolls back all exchanges before removing staged bytes. No
+success receipt is emitted after an uncertain post-publication state, and the
+caller must reconcile rather than retry.
+
 Attachment import reads a separately verified current-user-owned one-link source
 into a bounded buffer, binds the request to its SHA-256, and writes a mode-`0600`
 private same-parent temporary. File sync, parent rebinding,
@@ -118,6 +140,11 @@ a different or unsafe existing entry remains a typed conflict.
 - Attachment IDs have at most 64 non-hidden components and may not end in `.md`;
   imported files are mode `0600` and never replace any entry.
 - Attachment import performs no network request and no implicit Markdown edit.
+- Backlink transactions contain 1–1,024 unique canonical note IDs, at most 4,096
+  non-overlapping exact-preimage replacements and at most 64 MiB each of
+  aggregate base/result bytes.
+- Backlink rewrite is dry-run by default; a successful write is all-or-nothing
+  for handled conflicts and I/O failures with a successful rollback.
 - Human output is deterministic `en_US`; JSON is locale-neutral.
 
 ## Boundary
@@ -127,7 +154,5 @@ no shared-library ABI yet. Markdown semantics and source-range discovery belong
 to Synapse Doc; this component owns only the raw lossless buffer, history,
 conflict detection, watching and atomic publication.
 
-Only synthetic copies were written during qualification. Long-lived
-multi-document sessions, formatting commands, backlink rewrite transactions,
-collaborative merging, remote attachment acquisition, packaging and Synapse OS
-composition remain later gates.
+Only synthetic copies were written during qualification. Long-lived collaborative sessions, formatting commands, crash-journal recovery,
+remote attachment acquisition and Synapse OS composition remain later gates.

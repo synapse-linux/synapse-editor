@@ -3,9 +3,10 @@
 #define SYNAPSE_EDITOR_INTERNAL_H
 
 #include <stddef.h>
+#include <sys/stat.h>
 #include <sys/types.h>
 
-#define SE_VERSION "0.1.0-alpha.4"
+#define SE_VERSION "0.1.0-alpha.5"
 #define SE_PATH_LIMIT 4096U
 #define SE_DOCUMENT_LIMIT (16U * 1024U * 1024U)
 #define SE_ATTACHMENT_LIMIT (64U * 1024U * 1024U)
@@ -13,6 +14,8 @@
 #define SE_OUTPUT_LIMIT (64U * 1024U * 1024U)
 #define SE_HISTORY_LIMIT (64U * 1024U * 1024U)
 #define SE_MAX_OPERATIONS 4096U
+#define SE_MAX_TRANSACTION_FILES 1024U
+#define SE_TRANSACTION_BYTES_LIMIT (64U * 1024U * 1024U)
 #define SE_MAX_XATTR_NAMES (64U * 1024U)
 #define SE_MAX_XATTR_BYTES (1024U * 1024U)
 #define SE_HASH_HEX_SIZE 65U
@@ -88,6 +91,35 @@ typedef struct {
     int deduplicated;
 } se_attachment_result;
 
+typedef struct {
+    size_t start;
+    size_t end;
+    unsigned char *before;
+    size_t before_size;
+    unsigned char *text;
+    size_t text_size;
+} se_backlink_operation;
+
+typedef struct {
+    char *note_id;
+    char base_sha256[SE_HASH_HEX_SIZE];
+    size_t base_bytes;
+    se_backlink_operation *operations;
+    size_t operation_count;
+    char result_sha256[SE_HASH_HEX_SIZE];
+    size_t result_bytes;
+} se_backlink_file;
+
+typedef struct {
+    char *source_note_id;
+    char *destination_note_id;
+    char plan_sha256[SE_HASH_HEX_SIZE];
+    se_backlink_file *files;
+    size_t file_count;
+    size_t replacement_count;
+    int wrote;
+} se_backlink_plan;
+
 void se_document_init(se_document *document);
 void se_document_free(se_document *document);
 int se_document_open(se_document *document, const char *path,
@@ -117,6 +149,12 @@ int se_attachment_import(const char *vault_path, const char *attachment_id,
                          int write_source, se_attachment_result *result,
                          char *error, size_t error_size);
 void se_attachment_result_free(se_attachment_result *result);
+void se_backlink_plan_init(se_backlink_plan *plan);
+void se_backlink_plan_free(se_backlink_plan *plan);
+int se_backlink_plan_load(const char *path, se_backlink_plan *plan,
+                          char *error, size_t error_size);
+int se_backlink_rewrite(const char *vault_path, se_backlink_plan *plan,
+                        int write_source, char *error, size_t error_size);
 int se_document_changed(const se_document *document);
 int se_document_sha256(const se_document *document,
                        char output[SE_HASH_HEX_SIZE]);
@@ -138,5 +176,29 @@ char *se_watch_json(const char *base_sha256, int timeout_ms, int changed,
 char *se_create_json(const se_create_result *result, size_t *size_out);
 char *se_rename_json(const se_rename_result *result, size_t *size_out);
 char *se_attachment_json(const se_attachment_result *result, size_t *size_out);
+char *se_backlink_json(const se_backlink_plan *plan, size_t *size_out);
+
+int se_internal_markdown_note_id(const char *value);
+int se_internal_open_directory_path(const char *path, int *directory_out,
+                                    char *error, size_t error_size);
+int se_internal_open_note_parent(int vault, const char *note_id,
+                                 int *directory_out, char **name_out,
+                                 char *error, size_t error_size);
+int se_internal_note_parent_matches_path(const char *vault_path,
+                                         const char *note_id, int expected);
+int se_internal_owned_safe_directory(int directory);
+int se_internal_open_regular_at(int directory, const char *name, size_t limit,
+                                int *file_out, struct stat *status_out,
+                                char *error, size_t error_size);
+int se_internal_read_fd_all(int file, const struct stat *initial, size_t limit,
+                            unsigned char **data_out, size_t *size_out,
+                            char *error, size_t error_size);
+int se_internal_copy_xattrs(int source, int destination,
+                            char *error, size_t error_size);
+int se_internal_create_temporary(int directory, char name[96],
+                                 char *error, size_t error_size);
+int se_internal_write_all(int file, const unsigned char *data, size_t size);
+int se_internal_exchange_names(int directory, const char *left,
+                               const char *right);
 
 #endif

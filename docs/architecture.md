@@ -47,6 +47,17 @@ vault + source ID + destination ID + required base SHA-256
                 ▼
         synapse.editor.rename/v1
 
+Doc-authorized source ranges + exact per-note CAS bases
+        │ preview: load every note and validate every preimage
+        └── explicit --write
+                │ stage all result buffers in private same-parent files
+                │ verify every base and parent again
+                │ exchange each result while retaining every original inode
+                │ verify and sync complete visible set
+                │ rollback every exchange in reverse on handled failure
+                ▼
+        synapse.editor.backlink-rewrite/v1
+
 local binary source + attachment ID + required collision policy
         │ preview: hash source and validate destination
         └── explicit --write + required source SHA-256
@@ -121,6 +132,22 @@ A parent move, source race or failed postcondition triggers a reverse
 the original source name is absent. Failure to prove or complete that rollback
 is reported as uncertain and never as success. No other Markdown file is opened,
 so backlink rewrite is explicitly outside this single-file namespace operation.
+
+Multi-file backlink rewrite consumes only raw byte ranges and preimages that a
+Doc-authorized client placed in the exact plan. Every note is independently
+opened through the vault descriptor, content-hash checked and transformed in
+memory before any temporary is created. Operations address the original source,
+are non-overlapping and preserve every byte outside their explicit ranges.
+
+Publication holds a non-blocking exclusive lock on the opened vault directory,
+prepares all files first, then rechecks every base and parent. Competing
+backlink transactions therefore cannot interleave. Each `RENAME_EXCHANGE` leaves the original inode at its private temporary name until
+the complete visible result set is verified and directory-synced. A handled
+conflict, injected exchange failure or failed postcondition exchanges prior
+files back in reverse order and removes staged results. An uncertain rollback or
+post-commit cleanup returns no success receipt; callers reconcile in read-only
+mode and never retry the write. The note namespace rename is not part of this
+transaction.
 
 Attachment import accepts arbitrary bytes but keeps source and destination
 bounded independently from Markdown documents. The local source is read through

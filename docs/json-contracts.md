@@ -90,6 +90,45 @@ overwrite when possible and otherwise fail as uncertain I/O errors. No success
 contract is emitted for an ambiguous state. Rename does not inspect or rewrite
 backlinks, aliases, frontmatter or any other note.
 
+## `synapse.editor.backlink-rewrite-plan/v1`
+
+`rewrite-backlinks VAULT --plan PLAN` consumes an exact object containing
+`schema`, `sourceNoteId`, `destinationNoteId` and `files`. The two IDs describe
+the already separate namespace rename and must be distinct safe Markdown IDs.
+`files` contains 1–1,024 unique entries ordered by UTF-8 note ID. Each entry
+contains exactly `noteId`, `baseSha256`, `baseBytes` and `operations`.
+
+There are at most 4,096 operations across the transaction. Each operation
+contains exactly `startByte`, `endByte`, `before` and `text`. Ranges are ordered,
+non-overlapping half-open offsets into the unchanged base source, must lie on
+UTF-8 boundaries and must exactly match the `before` bytes. Synapse Doc owns
+creation of these semantic target replacements; Editor treats them only as raw
+lossless byte edits. Aggregate source and result bytes are independently bounded
+to 64 MiB, while each note remains bounded to 16 MiB.
+
+## `synapse.editor.backlink-rewrite/v1`
+
+A successful preview or write contains exactly:
+
+- `schema`, `sourceNoteId`, `destinationNoteId` and `planSha256`;
+- transaction totals `files` and `replacements`;
+- `wrote`, true only after every replacement is published, verified, synced and
+  every private preimage is removed;
+- `results`, ordered by UTF-8 note ID.
+
+Each result contains exactly `noteId`, `baseSha256`, `resultSha256`, `baseBytes`,
+`resultBytes` and `replacements`. Preview is the default and always returns
+`wrote=false` without mutation. Explicit `--write` loads and validates every
+base before staging, retains every original inode during sequential atomic
+exchange, verifies the complete visible set and rolls back all exchanged files
+in reverse order on a handled conflict or publication failure. A typed CAS
+conflict exits 3. An uncertain post-publication or rollback state exits 1 without
+a success receipt and must be reconciled rather than retried.
+
+The transaction does not rename the note, resolve links or parse Markdown. The
+namespace rename and multi-file backlink rewrite remain two explicit
+transactions.
+
 ## `synapse.editor.attachment-import/v1`
 
 `import-attachment VAULT ATTACHMENT_ID --source-file FILE --collision POLICY`

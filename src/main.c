@@ -18,6 +18,8 @@ static void usage(FILE *output) {
           "  synapse-editor rename VAULT SOURCE_ID DESTINATION_ID\n"
           "                              --base-sha256 HASH [--write]\n"
           "                              [--format text|json]\n"
+          "  synapse-editor rewrite-backlinks VAULT --plan PLAN [--write]\n"
+          "                              [--format text|json]\n"
           "  synapse-editor import-attachment VAULT ATTACHMENT_ID\n"
           "                              --source-file FILE\n"
           "                              [--source-sha256 HASH]\n"
@@ -26,9 +28,9 @@ static void usage(FILE *output) {
           "  synapse-editor watch FILE --base-sha256 HASH [--timeout-ms 0..30000]\n"
           "                            [--format text|json]\n"
           "\n"
-          "Lossless bounded UTF-8 source editing. Apply, create, rename and\n"
-          "attachment import preview by default; mutation requires --write and\n"
-          "verified authority.\n",
+          "Lossless bounded UTF-8 source editing. Apply, create, rename,\n"
+          "backlink rewrite and attachment import preview by default; mutation\n"
+          "requires --write and verified authority.\n",
           output);
 }
 
@@ -182,6 +184,60 @@ static int command_rename(int argc, char **argv) {
                result.source_bytes, result.renamed ? "yes" : "no");
     }
     se_rename_result_free(&result);
+    return 0;
+}
+
+static int command_rewrite_backlinks(int argc, char **argv) {
+    if (argc < 5) return 2;
+    output_format format = OUTPUT_TEXT;
+    const char *plan_path = NULL;
+    int write_source = 0;
+    int format_seen = 0;
+    for (int i = 3; i < argc; i++) {
+        if (strcmp(argv[i], "--plan") == 0 && i + 1 < argc && !plan_path)
+            plan_path = argv[++i];
+        else if (strcmp(argv[i], "--write") == 0 && !write_source)
+            write_source = 1;
+        else if (strcmp(argv[i], "--format") == 0 && i + 1 < argc
+                 && !format_seen) {
+            if (parse_format(argv[++i], &format) != 0) return 2;
+            format_seen = 1;
+        } else return 2;
+    }
+    if (!plan_path) return 2;
+    char error[512] = {0};
+    se_backlink_plan plan;
+    se_backlink_plan_init(&plan);
+    int loaded = se_backlink_plan_load(plan_path, &plan,
+                                       error, sizeof(error));
+    if (loaded != SE_SAVE_OK) {
+        fprintf(stderr, "synapse-editor: %s\n",
+                error[0] ? error : "cannot load backlink rewrite plan");
+        se_backlink_plan_free(&plan);
+        return loaded == SE_SAVE_CONFLICT ? 3 : 1;
+    }
+    int rewritten = se_backlink_rewrite(argv[2], &plan, write_source,
+                                        error, sizeof(error));
+    if (rewritten != SE_SAVE_OK) {
+        fprintf(stderr, "synapse-editor: %s\n",
+                error[0] ? error : "cannot rewrite backlinks transactionally");
+        se_backlink_plan_free(&plan);
+        return rewritten == SE_SAVE_CONFLICT ? 3 : 1;
+    }
+    if (format == OUTPUT_JSON) {
+        size_t size = 0;
+        char *json = se_backlink_json(&plan, &size);
+        if (!json) {
+            se_backlink_plan_free(&plan);
+            return 1;
+        }
+        write_json(json, size);
+    } else {
+        printf("Editor backlink rewrite: %zu files, %zu replacements, wrote %s\n",
+               plan.file_count, plan.replacement_count,
+               plan.wrote ? "yes" : "no");
+    }
+    se_backlink_plan_free(&plan);
     return 0;
 }
 
@@ -394,6 +450,8 @@ int main(int argc, char **argv) {
         result = command_create(argc, argv);
     else if (argc >= 2 && strcmp(argv[1], "rename") == 0)
         result = command_rename(argc, argv);
+    else if (argc >= 2 && strcmp(argv[1], "rewrite-backlinks") == 0)
+        result = command_rewrite_backlinks(argc, argv);
     else if (argc >= 2 && strcmp(argv[1], "import-attachment") == 0)
         result = command_import_attachment(argc, argv);
     else if (argc >= 2 && strcmp(argv[1], "watch") == 0)

@@ -1,6 +1,18 @@
 # Changelog
 
-## Unreleased — 0.1.0-alpha.4
+## Unreleased — 0.1.0-alpha.5
+
+- Add dry-run-by-default `synapse.editor.backlink-rewrite-plan/v1` and
+  `synapse.editor.backlink-rewrite/v1` multi-file CAS contracts.
+- Validate up to 1,024 unique Markdown files, 4,096 exact source preimages and
+  bounded aggregate source/result bytes before staging any publication.
+- Retain every original inode during atomic exchanges and roll all visible
+  changes back in reverse order on handled conflicts and injected publication
+  failures.
+- Keep namespace rename, Markdown parsing and target resolution outside the
+  transaction; ambiguous post-write outcomes are never retried.
+
+## 0.1.0-alpha.4
 
 - Re-license the first-party lossless mutation provider under the MIT License.
 - Add dry-run-by-default `synapse.editor.attachment-import/v1` for bounded local
