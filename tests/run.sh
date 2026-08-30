@@ -6,7 +6,7 @@ root=$(mktemp -d)
 trap 'rm -rf "$root"' EXIT
 chmod 0700 "$root"
 
-[[ $($binary --version) == 'synapse-editor 0.1.0-alpha.4' ]]
+[[ $($binary --version) == 'synapse-editor 0.1.0-alpha.5' ]]
 $binary --help | grep -Fq 'Lossless bounded UTF-8 source editing'
 
 source_file="$root/Knowledge Note.md"

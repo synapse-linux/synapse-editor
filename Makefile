@@ -6,7 +6,7 @@ PREFIX ?= /usr
 BINDIR ?= $(PREFIX)/bin
 DATADIR ?= $(PREFIX)/share
 BUILD_DIR ?= build
-VERSION := 0.1.0-alpha.4
+VERSION := 0.1.0-alpha.5
 
 BASE_CPPFLAGS = -D_FORTIFY_SOURCE=3 -DSYNAPSE_EDITOR_VERSION='"$(VERSION)"'
 BASE_CFLAGS = -O2 -g -std=c17 -Wall -Wextra -Wpedantic -Werror -fstack-protector-strong -fPIE -march=x86-64 -mtune=generic
@@ -17,7 +17,7 @@ CPPFLAGS ?=
 CFLAGS ?=
 LDFLAGS ?=
 LDLIBS ?=
-SOURCES = src/main.c src/editor.c src/file.c src/plan.c
+SOURCES = src/main.c src/editor.c src/file.c src/plan.c src/transaction.c
 OBJECTS = $(patsubst src/%.c,$(BUILD_DIR)/%.o,$(SOURCES))
 TARGET = $(BUILD_DIR)/synapse-editor
 UNIT_TARGET = $(BUILD_DIR)/test-editor
@@ -52,6 +52,8 @@ test: $(TARGET) $(UNIT_TARGET)
 	$(PYTHON) tests/test_create_random.py "$(abspath $(TARGET))"
 	$(PYTHON) tests/test_rename_random.py "$(abspath $(TARGET))"
 	$(PYTHON) tests/test_attachment_random.py "$(abspath $(TARGET))"
+	$(PYTHON) tests/test_backlink_random.py "$(abspath $(TARGET))"
+	./tests/test_backlink_failure.sh "$(abspath $(TARGET))"
 
 install: $(TARGET)
 	install -D -m 0755 "$(TARGET)" "$(DESTDIR)$(BINDIR)/synapse-editor"

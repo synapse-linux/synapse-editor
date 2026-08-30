@@ -1744,3 +1744,61 @@ cleanup:
     free(destination_name);
     return outcome;
 }
+
+int se_internal_markdown_note_id(const char *value) {
+    return markdown_note_id(value);
+}
+
+int se_internal_open_directory_path(const char *path, int *directory_out,
+                                    char *error, size_t error_size) {
+    return open_directory_path(path, directory_out, error, error_size);
+}
+
+int se_internal_open_note_parent(int vault, const char *note_id,
+                                 int *directory_out, char **name_out,
+                                 char *error, size_t error_size) {
+    return open_note_parent(vault, note_id, directory_out, name_out,
+                            error, error_size);
+}
+
+int se_internal_note_parent_matches_path(const char *vault_path,
+                                         const char *note_id, int expected) {
+    return note_parent_matches_path(vault_path, note_id, expected);
+}
+
+int se_internal_owned_safe_directory(int directory) {
+    return owned_safe_directory(directory);
+}
+
+int se_internal_open_regular_at(int directory, const char *name, size_t limit,
+                                int *file_out, struct stat *status_out,
+                                char *error, size_t error_size) {
+    return open_regular_at(directory, name, limit, file_out, status_out,
+                           error, error_size);
+}
+
+int se_internal_read_fd_all(int file, const struct stat *initial, size_t limit,
+                            unsigned char **data_out, size_t *size_out,
+                            char *error, size_t error_size) {
+    return read_fd_all(file, initial, limit, data_out, size_out,
+                       error, error_size);
+}
+
+int se_internal_copy_xattrs(int source, int destination,
+                            char *error, size_t error_size) {
+    return copy_xattrs(source, destination, error, error_size);
+}
+
+int se_internal_create_temporary(int directory, char name[96],
+                                 char *error, size_t error_size) {
+    return create_temporary(directory, name, error, error_size);
+}
+
+int se_internal_write_all(int file, const unsigned char *data, size_t size) {
+    return write_all(file, data, size);
+}
+
+int se_internal_exchange_names(int directory, const char *left,
+                               const char *right) {
+    return exchange_names(directory, left, right);
+}
