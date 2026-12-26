@@ -1,0 +1,121 @@
+// SPDX-License-Identifier: MIT
+[[section-building-block-view]]
+== Building Block View
+
+=== Level 1 — Executable Composition
+
+Synapse Editor compiles to a single hardened C17 PIE executable
+(`build/synapse-editor`) assembled from five cohesive source modules sharing one
+internal header (`src/editor_internal.h`) and linked against `json-c` and
+OpenSSL `libcrypto`. The C unit-test harness (`build/test-editor`) links
+`src/editor.c` and `src/file.c` directly with `libcrypto` to exercise core buffer
+and VFS invariants without the JSON CLI wrapper.
+
+.C4 Container / Module View — internal building blocks of `synapse-editor` and linked system libraries
+image::../../c4/images/02-containers.svg[C4 Container / Module View — Synapse Editor,width=760]
+
+=== Level 1 — Blackbox Responsibilities
+
+[cols="2,4,3",options="header"]
+|===
+|Building Block |Responsibility |Interfaces / Source
+
+|CLI Front End
+|Parses direct `argv` for `--version`, `--help`, `inspect`, `apply`, `create`,
+ `rename`, `rewrite-backlinks`, `import-attachment`, and `watch`; rejects
+ duplicate or unknown flags (`exit 2`), gates mutation on `--write`, emits
+ deterministic `en_US` text or JSON to `stdout`, and maps `SE_SAVE_*` results
+ to exit codes `0`/`1`/`3`.
+|`src/main.c` (`main`, `command_*`)
+
+|Plan & Contract Codec
+|Reads bounded UTF-8 plan files (`<= 8 MiB`), parses exact JSON objects via
+ `json_tokener_new_ex(64)` with zero trailing non-whitespace bytes, enforces
+ `synapse.editor.plan/v1` base SHA-256 and exact field counts, dispatches
+ `replace`/`undo`/`redo`, and serializes path-free JSON receipts (`<= 64 MiB`).
+|`src/plan.c` (`se_apply_plan_file`, `se_document_json`, `se_result_json`,
+ `se_watch_json`, `se_create_json`, `se_rename_json`, `se_attachment_json`)
+
+|Lossless Buffer Core
+|Owns the valid non-NUL UTF-8 document buffer (`se_document`), validates UTF-8
+ sequences and code-point boundaries, computes lowercase SHA-256 digests via
+ OpenSSL `EVP_sha256()`, and maintains bounded `undo`/`redo` stacks (`se_change`)
+ storing exact removed and inserted slices.
+|`src/editor.c` (`se_utf8_valid`, `se_utf8_boundary`, `se_sha256`,
+ `se_document_replace`, `se_document_undo`, `se_document_redo`)
+
+|Multi-File Transaction Engine
+|Loads and validates `synapse.editor.backlink-rewrite-plan/v1` (1–1,024 sorted
+ unique Markdown note IDs, `<= 4,096` non-overlapping exact-preimage edits,
+ `<= 64 MiB` aggregate bounds), acquires non-blocking exclusive vault `flock`,
+ loads all files, stages all mode/xattr-preserving temporaries, executes
+ sequential `RENAME_EXCHANGE` with reverse rollback, and serializes
+ `synapse.editor.backlink-rewrite/v1`.
+|`src/transaction.c` (`se_backlink_plan_load`, `se_backlink_rewrite`,
+ `se_backlink_json`)
+
+|POSIX/Linux File & Watch Authority
+|Implements descriptor-relative `O_NOFOLLOW` traversal, safe note/attachment ID
+ validation, `euid` + `st_nlink == 1` + non-writable parent enforcement,
+ `getrandom()` private temporaries, bounded xattr preservation, `renameat2`
+ (`RENAME_EXCHANGE` / `RENAME_NOREPLACE`), parent rebinding, single-file save,
+ note create/rename, attachment import (`fail` / `deduplicate`), and
+ monotonic-bounded `inotify` watching via `/proc/self/fd`.
+|`src/file.c` (`se_document_open`, `se_document_save`, `se_document_watch`,
+ `se_note_create`, `se_note_rename`, `se_attachment_import`, `se_internal_*`)
+|===
+
+=== Level 2 — Internal Data Model and Compile-Time Bounds
+
+All five modules share `src/editor_internal.h`, which fixes all safety limits at
+compile time:
+
+[cols="3,2,4",options="header"]
+|===
+|Constant (`src/editor_internal.h`) |Bound |Applies To
+
+|`SE_DOCUMENT_LIMIT`
+|`16 MiB`
+|Source Markdown document, edited result buffer, or `create` initial content
+
+|`SE_ATTACHMENT_LIMIT`
+|`64 MiB`
+|Local binary attachment source and imported target (`NUL` bytes permitted)
+
+|`SE_PLAN_LIMIT`
+|`8 MiB`
+|`synapse.editor.plan/v1` and `synapse.editor.backlink-rewrite-plan/v1` files
+
+|`SE_OUTPUT_LIMIT`
+|`64 MiB`
+|Serialized JSON receipt emitted on `stdout`
+
+|`SE_HISTORY_LIMIT`
+|`64 MiB`
+|Combined `undo` + `redo` payload bytes in an editing session
+
+|`SE_MAX_OPERATIONS`
+|`4,096`
+|Operations in `plan/v1` or aggregate replacements in `backlink-rewrite-plan/v1`
+
+|`SE_MAX_TRANSACTION_FILES`
+|`1,024`
+|Unique canonical Markdown note IDs in one `rewrite-backlinks` transaction
+
+|`SE_TRANSACTION_BYTES_LIMIT`
+|`64 MiB`
+|Aggregate base/preimage/replacement bytes and aggregate result bytes per
+ `rewrite-backlinks` transaction
+
+|`SE_MAX_XATTR_NAMES` / `SE_MAX_XATTR_BYTES`
+|`64 KiB` / `1 MiB`
+|Extended-attribute name list and aggregate value payload copied on rewrite
+
+|`SE_PATH_LIMIT` / `SE_MAX_PATH_DEPTH`
+|`4,096 B` / `64`
+|Path length and non-symlink directory component depth
+
+|`SE_WATCH_TIMEOUT_MAX_MS`
+|`30,000 ms`
+|Upper bound for `watch --timeout-ms` (`0..30000`, default `1000`)
+|===

@@ -1,0 +1,110 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- SPDX-License-Identifier: MIT -->
+<svg xmlns="http://www.w3.org/2000/svg" width="1020" height="546" viewBox="0 0 1020 546" role="img" aria-label="C4 Container and Module View — Synapse Editor Level 1">
+  <style>
+  text { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif; }
+  .title { font-size: 18px; font-weight: 700; fill: #0f172a; }
+  .subtitle { font-size: 12px; fill: #475569; }
+  .box-title { font-size: 13px; font-weight: 700; fill: #ffffff; }
+  .box-sub { font-size: 10.5px; fill: #e2e8f0; }
+  .group-label { font-size: 11px; font-weight: 700; fill: #334155; letter-spacing: 0.4px; }
+  .edge-label { font-size: 10px; fill: #334155; }
+</style>
+
+  <defs>
+    <marker id="arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M 0 1 L 10 5 L 0 9 z" fill="#475569"/>
+    </marker>
+    <filter id="shadow" x="-5%" y="-5%" width="110%" height="115%">
+      <feDropShadow dx="0" dy="1" stdDeviation="2" flood-opacity="0.08"/>
+    </filter>
+  </defs>
+
+  <rect width="1020" height="546" rx="8" fill="#ffffff" stroke="#e2e8f0" stroke-width="1"/>
+  <text x="28" y="34" class="title">C4 Container / Module View — Building Block Level 1</text>
+  <text x="28" y="54" class="subtitle">Single compiled C17 PIE executable (synapse-editor) composed of five internal modules and two system libraries (arc42 §5).</text>
+
+  <!-- System Boundary -->
+  <rect x="28" y="74" width="964" height="426" rx="10" fill="#f8fafc" stroke="#94a3b8" stroke-width="1.5" stroke-dasharray="6,4"/>
+  <text x="46" y="96" class="group-label">SYNAPSE-EDITOR EXECUTABLE (C17 · PIE · RELRO/NOW · _FORTIFY_SOURCE=3)</text>
+
+  <!-- Row 1: CLI Front End -->
+  <rect x="310" y="114" width="400" height="82" rx="8" fill="#1d4ed8" filter="url(#shadow)"/>
+  <text x="510" y="138" text-anchor="middle" class="box-title">CLI Front End (src/main.c)</text>
+  <text x="510" y="155" text-anchor="middle" class="box-sub">inspect · apply · create · rename · rewrite-backlinks · import-attachment · watch</text>
+  <text x="510" y="169" text-anchor="middle" class="box-sub">Direct-argv validation · --write gating · en_US text / JSON output</text>
+  <text x="510" y="183" text-anchor="middle" class="box-sub">Exit codes: 0 ok · 1 error/uncertain · 2 usage · 3 typed conflict</text>
+
+  <!-- Row 2: Plan Codec, Buffer Core, Transaction Engine -->
+  <rect x="52" y="242" width="276" height="96" rx="8" fill="#0369a1" filter="url(#shadow)"/>
+  <text x="190" y="266" text-anchor="middle" class="box-title">Plan &amp; Contract Codec (src/plan.c)</text>
+  <text x="190" y="283" text-anchor="middle" class="box-sub">Exact-field json-c parser (max depth 64)</text>
+  <text x="190" y="297" text-anchor="middle" class="box-sub">Executes synapse.editor.plan/v1 (&lt;= 8 MiB)</text>
+  <text x="190" y="311" text-anchor="middle" class="box-sub">Serializes document, result, watch, create,</text>
+  <text x="190" y="325" text-anchor="middle" class="box-sub">rename, attachment-import JSON (&lt;= 64 MiB)</text>
+
+  <rect x="372" y="242" width="276" height="96" rx="8" fill="#0f4c81" filter="url(#shadow)"/>
+  <text x="510" y="266" text-anchor="middle" class="box-title">Lossless Buffer Core (src/editor.c)</text>
+  <text x="510" y="283" text-anchor="middle" class="box-sub">Valid non-NUL UTF-8 buffer (&lt;= 16 MiB)</text>
+  <text x="510" y="297" text-anchor="middle" class="box-sub">Half-open [start,end) code-point checks</text>
+  <text x="510" y="311" text-anchor="middle" class="box-sub">Bounded undo/redo stacks (64 MiB / 4,096)</text>
+  <text x="510" y="325" text-anchor="middle" class="box-sub">SHA-256 digest via OpenSSL EVP API</text>
+
+  <rect x="692" y="242" width="276" height="96" rx="8" fill="#0369a1" filter="url(#shadow)"/>
+  <text x="830" y="266" text-anchor="middle" class="box-title">Transaction Engine (src/transaction.c)</text>
+  <text x="830" y="283" text-anchor="middle" class="box-sub">backlink-rewrite-plan/v1 (1-1,024 files)</text>
+  <text x="830" y="297" text-anchor="middle" class="box-sub">&lt;= 4,096 exact-preimage ops · &lt;= 64 MiB</text>
+  <text x="830" y="311" text-anchor="middle" class="box-sub">flock(LOCK_EX|LOCK_NB) vault lock</text>
+  <text x="830" y="325" text-anchor="middle" class="box-sub">Sequential exchange &amp; reverse rollback</text>
+
+  <!-- Row 3: File & Watch Authority + System Libraries -->
+  <rect x="52" y="388" width="516" height="92" rx="8" fill="#0f766e" filter="url(#shadow)"/>
+  <text x="310" y="412" text-anchor="middle" class="box-title">POSIX / Linux File &amp; Watch Authority (src/file.c)</text>
+  <text x="310" y="429" text-anchor="middle" class="box-sub">openat(O_NOFOLLOW) traversal (depth &lt;= 64, path &lt;= 4,096 B) · euid &amp; st_nlink==1</text>
+  <text x="310" y="443" text-anchor="middle" class="box-sub">getrandom() mode-0600 temps · renameat2(RENAME_EXCHANGE / RENAME_NOREPLACE)</text>
+  <text x="310" y="457" text-anchor="middle" class="box-sub">Bounded xattrs (64 KiB names / 1 MiB values) · parent rebinding · fsync</text>
+  <text x="310" y="471" text-anchor="middle" class="box-sub">Monotonic inotify watcher via /proc/self/fd (0-30,000 ms) + identity/hash recheck</text>
+
+  <rect x="608" y="396" width="168" height="76" rx="8" fill="#475569" filter="url(#shadow)"/>
+  <text x="692" y="422" text-anchor="middle" class="box-title">json-c</text>
+  <text x="692" y="439" text-anchor="middle" class="box-sub">Shared system library</text>
+  <text x="692" y="453" text-anchor="middle" class="box-sub">Strict JSON codec</text>
+
+  <rect x="800" y="396" width="168" height="76" rx="8" fill="#475569" filter="url(#shadow)"/>
+  <text x="884" y="422" text-anchor="middle" class="box-title">OpenSSL libcrypto</text>
+  <text x="884" y="439" text-anchor="middle" class="box-sub">Shared system library</text>
+  <text x="884" y="453" text-anchor="middle" class="box-sub">EVP_sha256() digests</text>
+
+  <!-- Internal edges -->
+  <line x1="400" y1="196" x2="245" y2="240" stroke="#475569" stroke-width="1.6" marker-end="url(#arrow)"/>
+  <rect x="266" y="208" width="110" height="14" rx="3" fill="#ffffff" fill-opacity="0.92"/>
+  <text x="321" y="218" text-anchor="middle" class="edge-label">plan / JSON receipts</text>
+
+  <line x1="510" y1="196" x2="510" y2="240" stroke="#475569" stroke-width="1.6" marker-end="url(#arrow)"/>
+  <rect x="462" y="208" width="96" height="14" rx="3" fill="#ffffff" fill-opacity="0.92"/>
+  <text x="510" y="218" text-anchor="middle" class="edge-label">se_document</text>
+
+  <line x1="620" y1="196" x2="775" y2="240" stroke="#475569" stroke-width="1.6" marker-end="url(#arrow)"/>
+  <rect x="650" y="208" width="118" height="14" rx="3" fill="#ffffff" fill-opacity="0.92"/>
+  <text x="709" y="218" text-anchor="middle" class="edge-label">rewrite-backlinks</text>
+
+  <line x1="328" y1="290" x2="370" y2="290" stroke="#475569" stroke-width="1.6" marker-end="url(#arrow)"/>
+  <line x1="692" y1="290" x2="650" y2="290" stroke="#475569" stroke-width="1.6" marker-end="url(#arrow)"/>
+
+  <line x1="190" y1="338" x2="190" y2="386" stroke="#475569" stroke-width="1.6" marker-end="url(#arrow)"/>
+  <rect x="128" y="354" width="124" height="14" rx="3" fill="#ffffff" fill-opacity="0.92"/>
+  <text x="190" y="364" text-anchor="middle" class="edge-label">se_read_regular_path</text>
+
+  <line x1="465" y1="338" x2="420" y2="386" stroke="#475569" stroke-width="1.6" marker-end="url(#arrow)"/>
+  <rect x="378" y="354" width="124" height="14" rx="3" fill="#ffffff" fill-opacity="0.92"/>
+  <text x="440" y="364" text-anchor="middle" class="edge-label">open / save / watch</text>
+
+  <line x1="740" y1="338" x2="530" y2="386" stroke="#475569" stroke-width="1.6" marker-end="url(#arrow)"/>
+  <rect x="556" y="354" width="136" height="14" rx="3" fill="#ffffff" fill-opacity="0.92"/>
+  <text x="624" y="364" text-anchor="middle" class="edge-label">se_internal_* VFS helpers</text>
+
+  <line x1="775" y1="338" x2="710" y2="394" stroke="#94a3b8" stroke-width="1.4" stroke-dasharray="4,4" marker-end="url(#arrow)"/>
+  <line x1="590" y1="338" x2="840" y2="394" stroke="#94a3b8" stroke-width="1.4" stroke-dasharray="4,4" marker-end="url(#arrow)"/>
+
+  <text x="28" y="526" class="subtitle">Shared internal interface: src/editor_internal.h. Unit test target (test-editor) links src/editor.c + src/file.c directly with libcrypto.</text>
+</svg>

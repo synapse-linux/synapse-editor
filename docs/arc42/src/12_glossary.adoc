@@ -1,0 +1,81 @@
+// SPDX-License-Identifier: MIT
+[[section-glossary]]
+== Glossary
+
+[cols="2,5",options="header"]
+|===
+|Term |Definition
+
+|Attachment ID
+|Validated non-hidden, vault-relative POSIX path (`<= 4,096` bytes, `<= 64`
+ components, no `.` prefix, no `..`, no control bytes) that must not end in
+ `.md` (case-insensitive).
+
+|CAS (Compare-and-Swap)
+|Precondition check requiring the on-disk target's lowercase SHA-256 digest
+ (plus device, inode, size, and single-link identity) to match the caller's
+ declared base before mutation proceeds.
+
+|Double CAS
+|Synapse Editor's pattern of verifying target identity, parent binding, and
+ SHA-256 both before staging a private temporary file and again immediately
+ before atomic publication.
+
+|Dry-Run / Preview
+|Default execution mode of all mutating subcommands (`apply`, `create`,
+ `rename`, `rewrite-backlinks`, `import-attachment`) when `--write` is omitted:
+ validates all preconditions and emits the exact JSON receipt with `wrote=false`
+ (or `created=false` / `renamed=false` / `imported=false`) without mutating
+ disk.
+
+|Exact-Major Contract
+|A versioned JSON schema (`synapse.editor.<name>/v1`) validated for exact schema
+ string, exact object key count, strict UTF-8, and zero trailing garbage;
+ unknown fields and unsupported major versions fail closed.
+
+|Half-Open Byte Range
+|An `[startByte, endByte)` byte interval into a UTF-8 buffer where both offsets
+ must lie on UTF-8 code-point boundaries. `startByte == endByte` denotes an
+ insertion; an empty `text` value denotes a deletion.
+
+|Lossless Buffer
+|The in-memory byte array (`se_document`) holding exact loaded UTF-8 bytes
+ without Markdown parsing or normalization, ensuring bytes outside explicit
+ replacement ranges remain bit-for-bit unchanged.
+
+|Note ID
+|Validated non-hidden, vault-relative path (`<= 4,096` bytes, `<= 64`
+ components, no `.` prefix, no `..`, no control bytes) ending in `.md`
+ (case-insensitive).
+
+|Preimage
+|Either (a) the exact `before` UTF-8 bytes supplied in a
+ `synapse.editor.backlink-rewrite-plan/v1` replacement operation and verified
+ against the live file before editing, or (b) the original file inode retained
+ at `.synapse-editor-*.tmp` during `RENAME_EXCHANGE` until commit completes.
+
+|`RENAME_EXCHANGE`
+|Linux `renameat2(2)` flag that atomically swaps two directory entries in place,
+ retaining the original inode at the temporary name so post-exchange
+ verification and lossless rollback remain possible.
+
+|`RENAME_NOREPLACE`
+|Linux `renameat2(2)` flag that atomically links or moves a path only if the
+ destination does not exist, returning `EEXIST` instead of overwriting any
+ existing file, symlink, or directory.
+
+|Typed Conflict
+|A recoverable concurrency or precondition mismatch (`SE_SAVE_CONFLICT`, CLI
+ exit code `3`) indicating a stale SHA-256 base, existing destination collision,
+ moved parent, or vault lock contention with zero silent overwrite.
+
+|Uncertain State
+|A post-publication or rollback failure (`exit 1`, no success receipt emitted)
+ where on-disk state could not be proven clean; callers must reconcile in
+ read-only mode and never blindly retry the write.
+
+|Vault Lock
+|Non-blocking exclusive advisory lock (`flock(vault, LOCK_EX \| LOCK_NB)`) held
+ on the opened vault directory descriptor during `rewrite-backlinks` to prevent
+ concurrent backlink transactions from interleaving.
+|===

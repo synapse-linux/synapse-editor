@@ -1,0 +1,33 @@
+// SPDX-License-Identifier: MIT
+[[section-appendices]]
+== Appendices
+
+Supporting specifications, historical design notes, changelog history, and
+repository agent rules that fall outside the 12 core arc42 sections are indexed
+here. The end-user and integrator CLI guide lives in
+link:../../usermanual/index.adoc[User Manual] and is linked directly from
+link:../../../README.md[README.md] alongside this architecture documentation.
+
+[cols="1,3,5",options="header"]
+|===
+|Appendix |Document |Purpose
+
+|Appendix A
+|link:../../json-contracts.md[JSON Contracts Specification]
+|Authoritative field-by-field schema definitions for all nine
+ `synapse.editor.*/v1` input and output contracts.
+
+|Appendix B
+|link:../../architecture.md[Legacy Architecture Overview & Data-Flow Diagrams]
+|Original text-diagram overview of lossless editing, filesystem boundaries,
+ watch behavior, and integration limits preserved from `0.1.0-alpha.1`–`0.1.0-alpha.5`.
+
+|Appendix C
+|link:../../../CHANGELOG.md[Changelog]
+|Release history from `0.1.0-alpha.1` through `0.1.0-alpha.5` (`develop@4530a43`).
+
+|Appendix D
+|link:../../../AGENTS.md[Synapse Editor Agent & Engineering Contract]
+|Repository-level invariants, safety gates, compiler/sanitizer requirements, and
+ packaging boundaries.
+|===

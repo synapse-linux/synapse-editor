@@ -1,0 +1,84 @@
+// SPDX-License-Identifier: MIT
+[[section-technical-risks]]
+== Risks and Technical Debt
+
+[cols="1,3,1,2,2,4,2",options="header"]
+|===
+|# |Item |Type |Impact |Likelihood / Priority |Mitigation |Reference
+
+|1
+|Linux `renameat2` (`RENAME_EXCHANGE` / `RENAME_NOREPLACE`) filesystem requirement
+|Risk
+|High (writes fail cleanly on filesystems lacking `renameat2`, such as older
+ FUSE mounts, network filesystems, or non-Linux hosts)
+|Medium / High
+|Fail closed without mutating the source and deliberately refuse any weaker
+ `rename(2)` fallback that would allow silent overwrites. Document local Linux
+ POSIX filesystem prerequisites (`ext4`, `xfs`, `btrfs`, `tmpfs`).
+|link:../../adr/0003-dry-run-double-cas-atomic-exchange-rollback.md[ADR 0003],
+ `src/file.c`
+
+|2
+|Single-hardlink (`st_nlink == 1`) and current-user ownership constraint
+|Risk
+|Medium (vaults using deduplicating hardlink backups, symlinks, or shared-group
+ writable folders are rejected)
+|Medium / Medium
+|Enforce fail-closed rejection (`exit 1` or `3`) to prevent aliasing edits to
+ unintended linked paths or cross-user tampering. Document the safe profile in
+ the User Manual; evaluate explicit opt-in policies only if future use cases
+ require them.
+|link:../../adr/0004-descriptor-relative-nofollow-lock-and-private-mode.md[ADR 0004],
+ `src/file.c`
+
+|3
+|No public shared-library C ABI or installed headers in Alpha
+|Debt
+|Medium (high-frequency GUI or batch callers incur process-spawn and JSON
+ serialization overhead per invocation)
+|High / Medium
+|Intentional Alpha boundary: prove all mutation contracts through direct-`argv`
+ JSON first across Synapse Doc, Knowledge, and Files before specifying a
+ versioned C ABI in a later gate.
+|link:../../adr/0002-cli-json-authority-no-alpha-abi.md[ADR 0002],
+ `Makefile`
+
+|4
+|Crash-window ambiguity and absence of crash-journal recovery or automatic retry
+|Risk
+|High (a hard power loss, `SIGKILL`, or rollback failure mid-exchange during
+ `apply --write` or `rewrite-backlinks --write` can leave a partial state or a
+ `.synapse-editor-*.tmp` preimage on disk)
+|Low / High
+|Emit no success receipt on uncertain post-publication or rollback failure
+ (`exit 1`), preserve surviving original bytes at the temporary name when
+ rollback fails, forbid automatic retry, and require callers to reconcile in
+ read-only mode. Persistent crash-journal recovery is tracked as a post-Alpha
+ gate.
+|link:../../adr/0003-dry-run-double-cas-atomic-exchange-rollback.md[ADR 0003],
+ `src/transaction.c`, `src/file.c`
+
+|5
+|Two-transaction split between `rename` and `rewrite-backlinks`
+|Debt
+|Medium (a crash or conflict between renaming a note and rewriting backlinks
+ leaves the renamed note live while backlinks still point to the old ID until
+ the caller reconciles)
+|Medium / Medium
+|Keep both transactions explicitly CAS-bound, previewable, and idempotently
+ inspectable by the caller (Synapse Doc + Knowledge) so recovery can re-scan
+ the vault and build a fresh backlink plan.
+|`docs/architecture.md`, `src/transaction.c`
+
+|6
+|Synthetic-only qualification coverage in Alpha
+|Debt
+|Medium (only isolated synthetic temporary workspaces were mutated during
+ `0.1.0-alpha.5`; live GUI, packaging, and Synapse OS composition remain
+ unproven)
+|High / Medium
+|Keep packaging isolated in `synapse-pkgbuilds/synapse-editor` and defer live
+ deployment and OS composition until all compiler, sanitizer, analyzer,
+ hardening, and integration gates pass.
+|`AGENTS.md`, `CHANGELOG.md`
+|===

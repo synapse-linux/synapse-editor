@@ -1,0 +1,44 @@
+// SPDX-License-Identifier: MIT
+[[section-solution-strategy]]
+== Solution Strategy
+
+Synapse Editor achieves its quality goals through four foundational architectural
+decisions, each recorded as a single-source ADR in `docs/adr/`:
+
+[cols="2,3,3,2",options="header"]
+|===
+|Quality Goal (§1) |Architectural Approach |Concrete Realization |ADR
+
+|Lossless Data Integrity
+|Syntax-agnostic raw UTF-8 byte buffer with half-open byte ranges and exact
+ inverse history
+|`src/editor.c` validates non-NUL UTF-8 and code-point boundaries, edits
+ `[startByte, endByte)` slices directly, and stores removed+inserted bytes for
+ bounded `undo`/`redo`; Markdown semantics stay in Synapse Doc.
+|link:../../adr/0001-lossless-utf8-byte-range-editing.md[ADR 0001]
+
+|Contract Verifiability
+|Direct-`argv` exact-major JSON CLI authority without premature C ABI freeze
+|`src/main.c`, `src/plan.c`, and `src/transaction.c` enforce exact schema
+ strings, exact object field counts, path-free receipts, deterministic `en_US`
+ text, and typed exit codes `0`/`1`/`2`/`3`.
+|link:../../adr/0002-cli-json-authority-no-alpha-abi.md[ADR 0002]
+
+|Atomicity & Conflict Safety
+|Dry-run-by-default mutations with double CAS verification and Linux
+ `renameat2` exchange/no-replace rollback
+|`src/file.c` and `src/transaction.c` gate writes behind `--write`, verify
+ device/inode/SHA-256/parent twice, retain original inodes via
+ `RENAME_EXCHANGE`, enforce no-overwrite via `RENAME_NOREPLACE`, and roll back
+ handled failures in reverse order without silent retry.
+|link:../../adr/0003-dry-run-double-cas-atomic-exchange-rollback.md[ADR 0003]
+
+|Fail-Closed Security & Bounded Determinism
+|Descriptor-relative `O_NOFOLLOW` traversal, exclusive vault lock, private
+ mode-`0600` creation, and compile-time caps
+|`src/file.c` walks paths component-by-component with `O_NOFOLLOW`, enforces
+ `euid` ownership, `st_nlink == 1`, and non-writable parents, creates
+ `getrandom()` mode-`0600` temps/targets, and `src/transaction.c` serializes
+ backlink plans with `flock(LOCK_EX \| LOCK_NB)`.
+|link:../../adr/0004-descriptor-relative-nofollow-lock-and-private-mode.md[ADR 0004]
+|===

@@ -1,0 +1,67 @@
+// SPDX-License-Identifier: MIT
+[[section-context-and-scope]]
+== Context and Scope
+
+=== Business Context
+
+Synapse Editor sits between local callers (operators, scripts, and upstream
+Synapse clients such as Synapse Doc, Knowledge, and Files) and the local Linux
+vault filesystem. Callers remain responsible for discovering semantic edit
+locations (such as Markdown backlink spans); Synapse Editor is the sole
+authority for validating byte-range preconditions and performing conflict-safe,
+atomic filesystem mutations.
+
+.C4 System Context — actors, upstream Synapse clients, local vault filesystem, and Linux kernel boundaries
+image::../../c4/images/01-system-context.svg[C4 System Context — Synapse Editor,width=760]
+
+=== Technical Context
+
+[cols="2,2,2,3",options="header"]
+|===
+|Partner |Input to Synapse Editor |Output from Synapse Editor |Protocol / Boundary
+
+|Operator / Automation
+|Direct CLI `argv` (`inspect`, `apply`, `create`, `rename`,
+ `rewrite-backlinks`, `import-attachment`, `watch`)
+|Deterministic `en_US` text or JSON on `stdout`; diagnostics on `stderr`; exit
+ code `0`/`1`/`2`/`3`
+|Local POSIX process invocation (local terminal or headless SSH; zero shell
+ evaluation)
+
+|Synapse Doc / Knowledge / Files Clients
+|Exact-major JSON plans (`synapse.editor.plan/v1`,
+ `synapse.editor.backlink-rewrite-plan/v1`), SHA-256 preconditions, content or
+ attachment files
+|Path-free exact-major JSON receipts (`document/v1`, `result/v1`, `create/v1`,
+ `rename/v1`, `backlink-rewrite/v1`, `attachment-import/v1`, `watch/v1`)
+|Direct `argv` + bounded JSON files (`<= 8 MiB` input, `<= 64 MiB` output);
+ see link:../../json-contracts.md[JSON Contracts]
+
+|Local Vault & Source Filesystem
+|Owned single-link UTF-8 notes (`<= 16 MiB`), local binary attachments
+ (`<= 64 MiB`), existing modes and bounded extended attributes
+|Private mode-`0600` temporaries/creations, atomically exchanged/moved entries,
+ synced parent directories
+|Descriptor-relative POSIX/Linux VFS I/O (`openat(O_NOFOLLOW)`, `fstatat`,
+ `flistxattr`/`fgetxattr`/`fsetxattr`, `fsync`)
+
+|Linux Kernel Services
+|Directory/file descriptors, watch masks, monotonic deadlines, lock requests
+|Atomic directory mutations, CSPRNG bytes, `inotify` event batches, exclusive
+ vault lock acquisition
+|`renameat2(RENAME_EXCHANGE \| RENAME_NOREPLACE)`, `flock(LOCK_EX \| LOCK_NB)`,
+ `getrandom()`, `inotify` on `/proc/self/fd/<fd>`, `poll()`, `CLOCK_MONOTONIC`
+|===
+
+=== Explicit Out-of-Scope Boundary
+
+Synapse Editor deliberately excludes:
+
+* Markdown parsing, AST normalization, frontmatter rewriting, alias editing, or
+  automatic link discovery (owned by Synapse Doc).
+* Combining namespace `rename` and multi-file `rewrite-backlinks` into a single
+  cross-operation transaction (they remain two explicit transactions).
+* Remote HTTP/network attachment downloading or automatic insertion of Markdown
+  attachment links.
+* Public shared-library C ABI, background daemons, collaborative multi-user
+  sessions, and persistent write-ahead crash journals.
