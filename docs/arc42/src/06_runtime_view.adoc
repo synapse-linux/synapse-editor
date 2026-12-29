@@ -1,0 +1,97 @@
+// SPDX-License-Identifier: MIT
+[[section-runtime-view]]
+== Runtime View
+
+The diagram below captures the critical double-CAS atomic publication and
+reverse-order rollback path shared by single-file `apply --write` and multi-file
+`rewrite-backlinks --write`.
+
+.Runtime View — load, dry-run gate, private staging, double-CAS `renameat2(RENAME_EXCHANGE)`, and reverse rollback
+image::../../c4/images/03-runtime.svg[Runtime View — Double-CAS Atomic Publication and Rollback,width=760]
+
+=== Scenario 1: Single-File Lossless Edit (`apply`)
+
+1. `se_document_open()` walks the parent path with `O_NOFOLLOW`, opens the
+   single-link user-owned source file, verifies stable `stat` metadata (`st_dev`,
+   `st_ino`, `st_size`, `st_mtim`, `st_ctim`) across the read, validates
+   non-NUL UTF-8, and records `base_sha256`, `base_device`, and `base_inode`.
+2. `se_apply_plan_file()` parses `synapse.editor.plan/v1`, rejects any base
+   SHA-256 mismatch with conflict exit `3`, and applies sequential `replace`,
+   `undo`, and `redo` operations in memory.
+3. Without `--write`, the process emits `synapse.editor.result/v1` with
+   `wrote=false` and exits `0`.
+4. With `--write`, `se_document_save()` verifies current identity and hash
+   first. If final bytes match the base (`!se_document_changed()`), it skips
+   publication (`wrote=false`), avoiding inode churn. Otherwise it stages a
+   `getrandom()` mode-`0600` same-directory temporary, copies POSIX mode and
+   bounded xattrs, `fsync`s the file, verifies base identity and hash a second
+   time, and executes `renameat2(RENAME_EXCHANGE)`.
+5. After exchange, `exchanged_original_matches()` confirms the original inode
+   and bytes now sit at the temporary name. A mismatch triggers an immediate
+   reverse `RENAME_EXCHANGE` and exits `3` (or `1` if rollback fails, leaving
+   the surviving original at the temporary name). Only verified publications
+   unlink the temporary, `fsync` the parent directory, re-stat the published
+   target, and emit `wrote=true`.
+
+=== Scenario 2: Exclusive Create, Rename, and Attachment Import (`RENAME_NOREPLACE`)
+
+* **`create` (`se_note_create`):** validates non-hidden `.md` ID and existing
+  owned parent, confirms `ENOENT`, and on `--write` writes a synced mode-`0600`
+  same-parent temporary, rebinds the parent descriptor to `vault_path`, and
+  publishes via `renameat2(RENAME_NOREPLACE)`. Post-publication inode/hash
+  verification, parent rebinding, and parent `fsync` precede `created=true`;
+  failed postconditions unlink only the proven created inode.
+* **`rename` (`se_note_rename`):** verifies source CAS (`--base-sha256`, device,
+  inode, mode, single link), confirms destination `ENOENT`, rebinds both parents,
+  and on `--write` moves the same inode via `renameat2(RENAME_NOREPLACE)`. Both
+  parent directories are synced (once if identical). Failed postconditions
+  attempt reverse `RENAME_NOREPLACE` only when destination still holds the
+  verified inode and the source slot is absent.
+* **`import-attachment` (`se_attachment_import`):** buffers `<= 64 MiB` local
+  binary bytes, verifies required `--source-sha256` on `--write`, and publishes
+  mode-`0600` via `RENAME_NOREPLACE`. Under `--collision deduplicate`, an
+  existing or concurrently published private mode-`0600` one-link regular file
+  with identical size and SHA-256 returns `imported=false, deduplicated=true`;
+  any different bytes or unsafe entry exits `3` without overwriting.
+
+=== Scenario 3: Multi-File Transactional Backlink Rewrite (`rewrite-backlinks`)
+
+1. `se_backlink_plan_load()` parses `synapse.editor.backlink-rewrite-plan/v1`
+   (1–1,024 strictly UTF-8-sorted unique note IDs, distinct `sourceNoteId` /
+   `destinationNoteId`, `<= 4,096` ordered non-overlapping ops with non-identity
+   exact `before` preimages, `<= 64 MiB` aggregate input).
+2. `se_backlink_rewrite()` opens the vault descriptor and acquires a
+   non-blocking exclusive `flock(vault, LOCK_EX | LOCK_NB)`; lock contention
+   exits immediately with `3`.
+3. Every file is opened descriptor-relative beneath the vault, checked against
+   `baseSha256`, `baseBytes`, UTF-8 boundaries, and exact `before` preimages,
+   and transformed in memory (`<= 64 MiB` aggregate results) before any
+   temporary exists. Dry-run returns `wrote=false` here.
+4. On `--write`, all mode/xattr-preserving temporaries are created and `fsync`ed,
+   every base and parent binding is rechecked, and files are exchanged
+   sequentially via `RENAME_EXCHANGE` while keeping every original inode at its
+   temporary name.
+5. After all exchanges pass verification and every parent directory is synced
+   and re-verified, `visible_commit_complete` is latched, temporary preimages
+   are unlinked, parents are synced again, and `wrote=true` is emitted.
+6. Any conflict, parent move, or injected `renameat2` failure prior to
+   `visible_commit_complete` invokes `rollback_files()` to exchange committed
+   files back in reverse index order, remove unexchanged temporaries, and sync
+   parents. Uncertain rollback or post-commit cleanup failures exit `1` without
+   emitting a success receipt.
+
+=== Scenario 4: Bounded Source Watching (`watch`)
+
+1. `se_document_open()` loads the target and compares `base_sha256` against
+   caller `--base-sha256`. Already-stale digests return `changed=true`
+   immediately without waiting.
+2. Otherwise `se_document_watch()` opens `inotify_init1(IN_NONBLOCK | IN_CLOEXEC)`
+   and attaches a watch to `/proc/self/fd/<directory_fd>` (covering
+   `IN_CLOSE_WRITE`, `IN_MOVED_TO`, `IN_MOVED_FROM`, `IN_DELETE`, `IN_CREATE`,
+   `IN_ATTRIB`, `IN_DELETE_SELF`, `IN_MOVE_SELF`).
+3. It checks conflict state immediately after watch installation (closing the
+   install race window) and then loops on `poll()` bounded by `CLOCK_MONOTONIC`
+   for `timeout_ms` (`0..30000`). Queue overflow (`IN_Q_OVERFLOW`) or parent
+   deletion/move (`IN_IGNORED | IN_DELETE_SELF | IN_MOVE_SELF`) conservatively
+   reports `changed=true`. Normal event batches trigger `verify_current()`, so
+   edits to unrelated sibling files never cause false positives.

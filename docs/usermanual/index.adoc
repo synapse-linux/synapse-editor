@@ -1,0 +1,348 @@
+// SPDX-License-Identifier: MIT
+= Synapse Editor — User & Integrator Manual
+:doctype: article
+:toc: left
+:toclevels: 3
+:icons: font
+:sectlinks:
+:sectanchors:
+
+This manual guides operators and upstream Synapse integrators (Synapse Doc,
+Knowledge, and Files) through building, running, and recovering from conflicts
+with `synapse-editor` (`0.1.0-alpha.5`, `develop@4530a43`). For system
+architecture, C4 views, ADRs, and quality scenarios, see
+link:../arc42/arc42-template.adoc[Architecture Documentation (arc42)]. For
+complete field-by-field JSON schemas, see
+link:../json-contracts.md[JSON Contracts].
+
+== Prerequisites, Build, and Verification
+
+=== System Requirements
+
+* Linux kernel with `renameat2` (`RENAME_EXCHANGE` and `RENAME_NOREPLACE`),
+  `inotify`, `/proc/self/fd`, `flock`, and `getrandom`
+* Local POSIX filesystem supporting `renameat2` (e.g., `ext4`, `xfs`, `btrfs`,
+  `tmpfs`)
+* C17 compiler (`cc`), `make`, `pkg-config`, `json-c`, OpenSSL `libcrypto`, and
+  Python 3 (for test suites)
+* Target vault and parent directories owned by the current user (`euid`) and not
+  group- or world-writable (`chmod 0700` or `0750` with no group write, i.e.,
+  `(mode & 0022) == 0`)
+
+=== Build and Run Tests
+
+[source,bash]
+----
+make
+make test
+----
+
+`make` builds `./build/synapse-editor`. `make test` runs `build/test-editor`,
+`tests/run.sh`, four deterministic randomized Python suites
+(`test_create_random.py`, `test_rename_random.py`, `test_attachment_random.py`,
+`test_backlink_random.py`), and `tests/test_backlink_failure.sh` (`LD_PRELOAD`
+rollback fault injection).
+
+// TODO: capture screenshot of terminal output from `make test` and `./build/synapse-editor --help` on a clean Linux shell.
+[NOTE]
+====
+*TODO: capture screenshot of CLI help and `make test` verification output.*
+`synapse-editor` is a headless CLI tool with no GUI. Capture a real terminal
+screenshot of `make test` and sample JSON receipts in `docs/usermanual/images/`
+once visual documentation assets are recorded.
+====
+
+== Safe Profile Quick Reference
+
+Every subcommand enforces the following fail-closed rules:
+
+* **Dry-run default:** `apply`, `create`, `rename`, `rewrite-backlinks`, and
+  `import-attachment` never mutate disk unless `--write` is explicitly passed.
+* **No symlinks or hardlinks:** paths are walked with `O_NOFOLLOW` (`<= 64`
+  components, `<= 4,096` bytes); source, plan, content, and attachment files
+  must be current-user-owned regular files with `st_nlink == 1`.
+* **Bounds:** documents and create content `<= 16 MiB` (valid non-NUL UTF-8);
+  attachments `<= 64 MiB` (arbitrary binary); plans `<= 8 MiB`; JSON receipts
+  `<= 64 MiB`; undo/redo history `<= 64 MiB`; operations `<= 4,096`;
+  `rewrite-backlinks` transactions `1..1,024` files and `<= 64 MiB` aggregate
+  base/result bytes; watch timeout `0..30,000` ms.
+* **Vault IDs:** relative paths with no leading/trailing `/`, no `.` or `..`,
+  no control bytes, and no hidden (`.`-prefixed) components. Note IDs must end
+  in `.md` (case-insensitive); attachment IDs must not end in `.md`.
+
+== Command Workflows
+
+=== 1. Inspect a Document (`inspect`)
+
+NOTE: Opening a source document from the CLI uses the `inspect` subcommand
+(internally `se_document_open`). There is no separate `open` subcommand.
+
+Use `inspect` to validate a regular UTF-8 file and capture its exact content,
+byte length, and lowercase `sourceSha256` before constructing an edit or rename
+request:
+
+[source,bash]
+----
+./build/synapse-editor inspect ./vault/Note.md --format json
+----
+
+Sample `synapse.editor.document/v1` output:
+
+[source,json]
+----
+{"schema":"synapse.editor.document/v1","sourceSha256":"...64-hex...","sourceBytes":42,"text":"# Title\n\nBody text.\n"}
+----
+
+With `--format text` (default), `inspect` prints a deterministic `en_US` line:
+
+[source,text]
+----
+Editor document: 42 bytes, SHA-256 ...64-hex...
+----
+
+=== 2. Apply Lossless Byte-Range Edits (`apply`)
+
+Author a `synapse.editor.plan/v1` JSON file referencing the exact `baseSha256`
+from `inspect`. Offsets `[startByte, endByte)` are half-open byte indices into
+the buffer as modified by prior operations in the same plan and must lie on
+UTF-8 code-point boundaries. Insert uses `startByte == endByte`; delete uses
+`"text": ""`.
+
+Example `./edit-plan.json`:
+
+[source,json]
+----
+{
+  "schema": "synapse.editor.plan/v1",
+  "baseSha256": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+  "operations": [
+    { "op": "replace", "startByte": 2, "endByte": 7, "text": "Knowledge" },
+    { "op": "undo" },
+    { "op": "redo" }
+  ]
+}
+----
+
+*Step 1 — Preview without writing:*
+
+[source,bash]
+----
+./build/synapse-editor apply ./vault/Note.md --plan ./edit-plan.json --format json
+----
+
+Verify `changed` and `text` in the returned `synapse.editor.result/v1` JSON;
+`wrote` is always `false` during preview.
+
+*Step 2 — Publish atomically with `--write`:*
+
+[source,bash]
+----
+./build/synapse-editor apply ./vault/Note.md --plan ./edit-plan.json --write --format json
+----
+
+`apply --write` verifies device, inode, parent permissions, and SHA-256 twice,
+copies POSIX mode and bounded extended attributes into a private same-directory
+temporary, `fsync`s it, and swaps it via `renameat2(RENAME_EXCHANGE)`. If the
+final buffer is byte-identical to the base (e.g., an edit followed by `undo`),
+`--write` skips publication (`changed=false`, `wrote=false`) and avoids inode
+churn.
+
+=== 3. Create a New Note Exclusively (`create`)
+
+`create` publishes a new private mode-`0600` `.md` file from a separately
+verified owned regular UTF-8 `--content-file`. The destination parent directory
+must already exist inside the vault.
+
+[source,bash]
+----
+# Preview (verifies ID, content UTF-8, parent safety, and destination absence)
+./build/synapse-editor create ./vault 'folder/New note.md' \
+  --content-file ./initial.md --format json
+
+# Publish exclusively via renameat2(RENAME_NOREPLACE)
+./build/synapse-editor create ./vault 'folder/New note.md' \
+  --content-file ./initial.md --write --format json
+----
+
+Output schema: `synapse.editor.create/v1` (`created` is `false` on preview and
+`true` only after verified creation and parent `fsync`; `mode` is `384`, i.e.,
+`0600`). If any entry (regular file, symlink, hardlink, or directory) already
+exists at `folder/New note.md`, `create` exits `3` without overwriting it.
+
+=== 4. Rename an Existing Note (`rename`)
+
+`rename` moves a verified source inode to a distinct vault-relative `.md` ID
+using `renameat2(RENAME_NOREPLACE)`. Both parent directories must already exist.
+`rename` preserves inode, bytes, mode, and extended attributes, and never edits
+backlinks, frontmatter, or any other note.
+
+[source,bash]
+----
+# Preview rename against required base SHA-256
+./build/synapse-editor rename ./vault 'Old note.md' 'folder/New note.md' \
+  --base-sha256 HASH --format json
+
+# Execute atomic namespace move
+./build/synapse-editor rename ./vault 'Old note.md' 'folder/New note.md' \
+  --base-sha256 HASH --write --format json
+----
+
+Output schema: `synapse.editor.rename/v1` (`renamed` is `false` on preview and
+`true` only after destination inode/hash verification and directory sync).
+
+=== 5. Rewrite Backlinks Atomically Across Multiple Notes (`rewrite-backlinks`)
+
+After renaming a note (a separate transaction), a caller backed by Synapse Doc
+authors a `synapse.editor.backlink-rewrite-plan/v1` JSON plan listing 1–1,024
+unique Markdown note IDs strictly sorted in UTF-8 byte order (`strcmp`), up to
+4,096 total non-overlapping exact-preimage replacements, and at most 64 MiB
+each of aggregate source/plan and result bytes.
+
+Example `./backlink-plan.json`:
+
+[source,json]
+----
+{
+  "schema": "synapse.editor.backlink-rewrite-plan/v1",
+  "sourceNoteId": "Old note.md",
+  "destinationNoteId": "folder/New note.md",
+  "files": [
+    {
+      "noteId": "A.md",
+      "baseSha256": "...64-hex...",
+      "baseBytes": 24,
+      "operations": [
+        {
+          "startByte": 8,
+          "endByte": 16,
+          "before": "Old note",
+          "text": "folder/New note"
+        }
+      ]
+    }
+  ]
+}
+----
+
+[source,bash]
+----
+# Preview all files and verify every baseSha256, baseBytes, and exact before preimage
+./build/synapse-editor rewrite-backlinks ./vault \
+  --plan ./backlink-plan.json --format json
+
+# Publish transactionally under exclusive non-blocking vault flock
+./build/synapse-editor rewrite-backlinks ./vault \
+  --plan ./backlink-plan.json --write --format json
+----
+
+During `--write`, all result buffers are staged into private same-parent
+temporaries before any exchange occurs. Each file is then swapped via
+`RENAME_EXCHANGE` while keeping the original inode at its temporary name. On
+any handled CAS conflict or publication failure before commit completes, all
+exchanged files are rolled back in reverse order and no success receipt is
+emitted.
+
+=== 6. Import a Local Binary Attachment (`import-attachment`)
+
+`import-attachment` copies up to 64 MiB of arbitrary local binary bytes (NUL
+bytes permitted) into a safe non-Markdown vault-relative path with mode `0600`.
+It never performs network requests and never modifies Markdown notes.
+
+* `--collision fail`: rejects any existing destination entry (`exit 3`).
+* `--collision deduplicate`: never overwrites; succeeds with
+  `imported=false, deduplicated=true` only if an existing (or concurrently
+  imported) private mode-`0600`, single-link, current-user-owned regular file
+  matches the exact size and SHA-256 digest.
+* `--source-sha256 HASH`: optional on preview (which computes the digest),
+  mandatory when `--write` is specified.
+
+[source,bash]
+----
+# Preview and obtain sourceSha256
+./build/synapse-editor import-attachment ./vault 'assets/diagram.png' \
+  --source-file ./diagram.png --collision fail --format json
+
+# Write with required source digest and deduplicate policy
+./build/synapse-editor import-attachment ./vault 'assets/diagram.png' \
+  --source-file ./diagram.png --source-sha256 HASH \
+  --collision deduplicate --write --format json
+----
+
+=== 7. Watch a Document for External Changes (`watch`)
+
+`watch` attaches `inotify` to the open parent directory descriptor via
+`/proc/self/fd` for `--timeout-ms` (`0..30000`, default `1000`). If the file's
+SHA-256 already differs from `--base-sha256`, `watch` returns `changed=true`
+immediately. Events affecting unrelated sibling files do not set `changed=true`.
+
+[source,bash]
+----
+./build/synapse-editor watch ./vault/Note.md \
+  --base-sha256 HASH --timeout-ms 2000 --format json
+----
+
+Output schema: `synapse.editor.watch/v1`.
+
+== Exit Codes & Conflict Recovery
+
+=== Exit Code Summary
+
+[cols="1,2,5",options="header"]
+|===
+|Exit Code |Status |Recommended Caller Action
+
+|`0`
+|Success
+|Parse the `stdout` JSON receipt (if `--format json`). Verify the boolean
+ mutation field (`wrote`, `created`, `renamed`, `imported`, `deduplicated`)
+ matches expectation.
+
+|`1`
+|Error or Uncertain State
+|Inspect `stderr`. Distinguish pre-write validation/bound/path failures (safe
+ to fix input and re-run) from uncertain post-publication or rollback messages
+ (reconcile read-only; *never* blindly retry `--write`).
+
+|`2`
+|Usage Error
+|Fix CLI arguments, missing required options (`--plan`, `--content-file`,
+ `--base-sha256`, `--source-file`, `--source-sha256` with `--write`,
+ `--collision`), duplicate flags, or out-of-range `--timeout-ms`.
+
+|`3`
+|Typed Conflict
+|Target state changed or destination already exists; no silent overwrite
+ occurred. Re-inspect target state and rebuild the plan or choose a new ID.
+|===
+
+=== Recovering from Typed Conflicts (Exit `3`)
+
+1. Do *not* force-overwrite or replay a stale plan.
+2. Re-run `synapse-editor inspect` on the affected note(s) to fetch the current
+   `sourceSha256` and exact bytes.
+3. For `apply`, rebase or regenerate the `synapse.editor.plan/v1` against the
+   new `baseSha256` and preview before `--write`.
+4. For `create`, `rename`, or `import-attachment`, inspect whether the
+   destination already exists (`--collision deduplicate` may be used for
+   identical binary attachments).
+5. For `rewrite-backlinks`, if another transaction held the vault `flock` or a
+   note changed mid-flight, wait briefly, re-scan via Synapse Doc to generate a
+   fresh sorted plan with current hashes/offsets, preview, and re-run `--write`.
+
+=== Recovering from Uncertain Write / Rollback Failures (Exit `1`)
+
+If a write fails during post-publication verification, directory `fsync`,
+preimage cleanup, or conflict rollback (e.g., `stderr` reports `rollback failed`,
+`rollback is uncertain`, `recovery may be required`, or `cleanup is uncertain`):
+
+1. *Stop and do not automatically retry `--write`.* No success receipt was
+   emitted.
+2. Inspect the parent directory in read-only mode (for example with `ls -la`
+   and `synapse-editor inspect`).
+3. Check for any preserved private temporary file named
+   `.synapse-editor-<pid>-<hex>.tmp`: if an atomic exchange rollback failed,
+   Synapse Editor deliberately preserves the surviving original bytes at that
+   temporary name rather than deleting them.
+4. Compare SHA-256 digests of the visible note(s) and any `.synapse-editor-*.tmp`
+   file against your pre-write receipt/plan before manually restoring or
+   rebuilding a fresh plan.

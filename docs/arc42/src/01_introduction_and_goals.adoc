@@ -1,0 +1,105 @@
+// SPDX-License-Identifier: MIT
+[[section-introduction-and-goals]]
+== Introduction and Goals
+
+=== Requirements Overview
+
+Synapse Editor (`synapse-editor`, version `0.1.0-alpha.5`) is the bounded,
+lossless UTF-8 source-editing and vault-mutation authority for future Synapse
+Knowledge, Doc, and Files clients. It executes as a standalone Linux C17 CLI
+process with direct-`argv` exact-major JSON contracts (`synapse.editor.*/v1`)
+and deterministic `en_US` text output.
+
+Core capabilities implemented on `develop@4530a43`:
+
+* **Source inspection (`inspect`):** opens a verified regular non-NUL UTF-8 file
+  (`<= 16 MiB`) and reports its exact bytes, size, and lowercase SHA-256 digest.
+* **Lossless byte-range editing (`apply`):** executes `synapse.editor.plan/v1`
+  half-open `[startByte, endByte)` `replace`, `undo`, and `redo` operations on
+  UTF-8 code-point boundaries without parsing or normalizing Markdown.
+* **Safe vault namespace mutations (`create`, `rename`):** creates private
+  mode-`0600` `.md` notes and renames CAS-verified note inodes via
+  `renameat2(RENAME_NOREPLACE)` without overwriting existing entries.
+* **Multi-file transactional backlink rewrites (`rewrite-backlinks`):** applies
+  Doc-authored `synapse.editor.backlink-rewrite-plan/v1` edits across 1–1,024
+  unique Markdown files (`<= 4,096` exact-preimage replacements, `<= 64 MiB`
+  aggregate bounds) under a non-blocking exclusive vault `flock`, with
+  reverse-order rollback on handled conflicts or publication failures.
+* **Bounded binary attachment import (`import-attachment`):** copies up to
+  `64 MiB` of arbitrary local binary bytes to a non-Markdown vault-relative
+  identity under explicit `fail` or exact-byte `deduplicate` policies.
+* **Bounded conflict watching (`watch`):** monitors an open parent directory
+  descriptor via `inotify` for 0–30,000 ms and confirms changes through
+  device/inode/SHA-256 verification.
+
+All mutating commands are read-only previews by default; modifying disk always
+requires explicit `--write`.
+
+=== Quality Goals
+
+[cols="1,2,4",options="header"]
+|===
+|Priority |Quality Goal |Concrete Target
+
+|1
+|Lossless Data Integrity
+|Bytes outside explicit half-open UTF-8 replacement ranges remain byte-identical
+ (preserving BOM, CRLF, whitespace, frontmatter order, and unknown syntax);
+ POSIX permissions and bounded extended attributes survive in-place updates.
+
+|2
+|Atomicity & Conflict Safety
+|No silent overwrites: competing writers, creators, renamers, importers, or
+ backlink transactions produce at most one winner and typed conflict exit `3`
+ for losers; handled multi-file failures roll back completely with zero
+ stranded `.synapse-editor-*.tmp` files.
+
+|3
+|Fail-Closed Path & Privilege Security
+|Descriptor-relative `O_NOFOLLOW` traversal rejects symlinks, `..`, hidden vault
+ components, foreign ownership, group/world-writable parents, and hardlinks
+ (`st_nlink != 1`); no shell evaluation, no network access, and no local paths
+ in JSON receipts.
+
+|4
+|Bounded Resource & Locale Determinism
+|Hard compile-time caps govern documents (`16 MiB`), attachments (`64 MiB`),
+ plans (`8 MiB`), history (`64 MiB`), JSON output (`64 MiB`), operations
+ (`4,096`), transaction files (`1,024`), xattrs (`64 KiB` / `1 MiB`), and watch
+ waits (`0–30,000 ms`); human text is deterministic `en_US` and JSON is
+ locale-neutral.
+
+|5
+|Contract Verifiability
+|Every JSON schema enforces exact major version and exact field count; all unit,
+ CLI, concurrency, seeded differential, and `LD_PRELOAD` fault-injection suites
+ pass cleanly under `make test`.
+|===
+
+=== Stakeholders
+
+[cols="2,2,4",options="header"]
+|===
+|Role |Contact / Owner |Expectations
+
+|Synapse Linux Owner & Maintainers
+|Synapse Linux Project
+|Auditable C17 implementation under MIT License, strict compiler/sanitizer/hardening
+ compliance, and clear separation before OS composition.
+
+|Synapse Doc & Knowledge Integrators
+|Upstream Synapse Client Teams
+|Stable exact-major JSON contracts (`synapse.editor.*/v1`), lossless edits on
+ Doc-supplied byte ranges, reliable conflict signaling (`exit 3`), and zero
+ Markdown re-serialization surprises.
+
+|Synapse Files & CLI Operators
+|End Users / Automation Scripts
+|Safe dry-run default, SSH/headless operability without Wayland, private
+ mode-`0600` creations, and explicit conflict/recovery semantics.
+
+|Package Maintainers
+|`synapse-pkgbuilds/synapse-editor`
+|Reproducible `x86-64` baseline builds, minimal runtime dependencies
+ (`json-c`, OpenSSL `libcrypto`), and clean `make install` layout.
+|===

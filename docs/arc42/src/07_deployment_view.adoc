@@ -1,0 +1,50 @@
+// SPDX-License-Identifier: MIT
+[[section-deployment-view]]
+== Deployment View
+
+Synapse Editor deploys as a single unprivileged Linux user-space executable
+with no background daemon, no IPC socket, no elevated capabilities, and no
+graphical-session dependency.
+
+.Deployment View — Linux runtime host, filesystem requirements, qualification harness, and packaging boundary
+image::../../c4/images/04-deployment.svg[Deployment View — Linux Runtime and Qualification Boundary,width=760]
+
+=== Runtime Nodes & Artifact Mapping
+
+[cols="2,3,4",options="header"]
+|===
+|Node / Environment |Deployed Artifacts |Requirements & Constraints
+
+|Linux Workstation or Headless SSH Host (`x86-64` baseline)
+|`/usr/bin/synapse-editor` (`0755`),
+ `/usr/share/doc/synapse-editor/{README.md,CHANGELOG.md,architecture.md,json-contracts.md}`,
+ `/usr/share/licenses/synapse-editor/LICENSE` (`make install`)
+|Linux kernel supporting `renameat2(RENAME_EXCHANGE \| RENAME_NOREPLACE)`,
+ `inotify`, `/proc/self/fd`, `flock`, `getrandom`, `fsync`; shared `libjson-c`
+ and OpenSSL `libcrypto`; local filesystem supporting `renameat2` (e.g., `ext4`,
+ `xfs`, `btrfs`, `tmpfs`).
+
+|Qualification & CI Host
+|`build/synapse-editor`, `build/test-editor`, `tests/run.sh`,
+ `tests/test_*_random.py`, `tests/test_backlink_failure.sh`
+|C17 toolchain (GCC/Clang), `pkg-config`, Python 3, `dlfcn`/`-ldl` for
+ `LD_PRELOAD` fault injection. Executes exclusively against isolated synthetic
+ temporary workspaces (`0700`).
+
+|External Packaging Repository
+|`synapse-pkgbuilds/synapse-editor` (separate repository)
+|Holds the `PKGBUILD` and release packaging gates. Packaging is explicitly
+ excluded from this source repository and from live Synapse OS images until
+ acceptance.
+|===
+
+=== Build Hardening & Reproducibility Profile
+
+The `Makefile` enforces the following baseline compilation and link flags:
+
+* **ISA baseline:** `-march=x86-64 -mtune=generic`
+* **Hardening:** `-D_FORTIFY_SOURCE=3`, `-fstack-protector-strong`, `-fPIE`,
+  `-Wl,-z,relro,-z,now -pie`
+* **Diagnostics:** `-std=c17 -Wall -Wextra -Wpedantic -Werror`
+* **Reproducibility:** `-ffile-prefix-map`, `-fdebug-prefix-map`, and
+  `-fmacro-prefix-map` normalize build and source paths to `build` and `.`.

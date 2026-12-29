@@ -1,0 +1,32 @@
+// SPDX-License-Identifier: MIT
+[[section-design-decisions]]
+== Architecture Decisions
+
+Each architectural decision lives in a single file under `docs/adr/`. Decision
+rationale and consequences are maintained there rather than duplicated across
+chapters.
+
+[cols="1,5,2,3",options="header"]
+|===
+|ADR |Title |Status |Date / Supersedes
+
+|link:../../adr/0001-lossless-utf8-byte-range-editing.md[0001]
+|Lossless half-open UTF-8 byte-range editing without syntax parsing
+|Accepted
+|2026-08-29 (verified through `0.1.0-alpha.5`)
+
+|link:../../adr/0002-cli-json-authority-no-alpha-abi.md[0002]
+|Direct-argv exact-major JSON CLI authority without a public C ABI in Alpha
+|Accepted
+|2026-08-29 (updated through `0.1.0-alpha.5`)
+
+|link:../../adr/0003-dry-run-double-cas-atomic-exchange-rollback.md[0003]
+|Dry-run-by-default mutations with double CAS and `renameat2` rollback
+|Accepted
+|2026-08-30 (`0.1.0-alpha.1`–`0.1.0-alpha.5`)
+
+|link:../../adr/0004-descriptor-relative-nofollow-lock-and-private-mode.md[0004]
+|Descriptor-relative `O_NOFOLLOW` traversal, exclusive vault lock, and mode-`0600` creation
+|Accepted
+|2026-08-30 (`0.1.0-alpha.1`–`0.1.0-alpha.5`)
+|===

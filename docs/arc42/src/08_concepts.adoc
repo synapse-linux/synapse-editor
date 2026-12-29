@@ -1,0 +1,118 @@
+// SPDX-License-Identifier: MIT
+[[section-concepts]]
+== Crosscutting Concepts
+
+=== Domain Identities (Note ID vs Attachment ID)
+
+Vault-relative identities are validated before any directory descriptor is
+opened (`src/file.c`):
+
+* Must be valid non-NUL UTF-8, `<= 4,096` bytes, non-empty, relative (no
+  leading or trailing `/`), with at most 64 `/` components.
+* Every component rejects control bytes (`< 0x20` or `0x7f`), empty segments
+  (`//`), `.`, `..`, and any leading dot (`.hidden`, hidden metadata
+  directories).
+* **Markdown Note IDs (`create`, `rename`, `rewrite-backlinks`):** must end in
+  `.md` (case-insensitive: `.md`, `.MD`, `.Md`, `.mD`).
+* **Attachment IDs (`import-attachment`):** reuse the same component rules but
+  explicitly reject any `.md` suffix (case-insensitive) so attachment import
+  cannot bypass UTF-8 note creation rules.
+
+=== Security & Filesystem Safety
+
+* **Zero shell evaluation:** paths, note IDs, plan payloads, and error strings
+  are passed strictly as direct `argv` and C byte buffers; filenames containing
+  shell metacharacters (e.g., `note;touch PWNED.md`) remain inert data.
+* **No symlink traversal (`O_NOFOLLOW`):** every directory component is opened
+  step-by-step via `openat(..., O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW)`.
+  Parent directories must be owned by `geteuid()` and neither group- nor
+  world-writable (`(st_mode & 0022) == 0`).
+* **Single-link regular file discipline:** sources, plans, content files, and
+  attachments must satisfy `S_ISREG`, `st_uid == geteuid()`, and `st_nlink == 1`.
+  Reads verify identical `st_dev`, `st_ino`, `st_size`, `st_mtim`, and `st_ctim`
+  before and after reading to detect mid-read mutation.
+* **Private staging and creation:** temporaries use a 12-byte `getrandom()`
+  nonce (`.synapse-editor-<pid>-<24-hex>.tmp`) with `O_CREAT | O_EXCL | O_NOFOLLOW`
+  mode `0600`. Newly created notes and attachments always receive mode `0600`.
+* **Path-free contracts:** absolute host paths are never emitted in JSON
+  receipts.
+* **Zero network access:** no sockets, DNS, or HTTP clients exist in the binary.
+
+=== Error Handling & Exit-Code Taxonomy
+
+Internal mutation functions return one of three states (`SE_SAVE_OK = 0`,
+`SE_SAVE_CONFLICT = 1`, `SE_SAVE_ERROR = -1`), mapped uniformly by `src/main.c`:
+
+[cols="1,2,5",options="header"]
+|===
+|Exit Code |Category |Meaning & Caller Obligation
+
+|`0`
+|Success
+|Dry-run preview succeeded (`wrote=false` / `created=false` / `renamed=false` /
+ `imported=false`) or verified atomic write / watch completed. Exact JSON
+ receipt emitted on `stdout` when `--format json` is requested.
+
+|`1`
+|Error or Uncertain State
+|Contract/schema/bound violation, hostile path or permission failure, I/O error,
+ missing `renameat2` support, or uncertain post-publication/rollback state. No
+ success receipt is emitted. On uncertain write failures, callers must reconcile
+ in read-only mode rather than automatically retrying.
+
+|`2`
+|Usage Error
+|Invalid subcommand, missing required flag, duplicate flag, out-of-range
+ `--timeout-ms`, invalid SHA-256 hex string, or invalid `--format` /
+ `--collision`. Prints usage to `stderr`.
+
+|`3`
+|Typed Conflict (`SE_SAVE_CONFLICT`)
+|Stale base SHA-256, concurrent writer/creator/renamer/importer race, existing
+ destination collision, moved/unsafe parent during publication, or vault
+ `flock` contention during `rewrite-backlinks`. No silent overwrite occurred;
+ callers should re-inspect and rebuild plans.
+|===
+
+=== Persistence & Metadata Preservation
+
+* In-place rewrites (`apply --write` and `rewrite-backlinks --write`) preserve
+  the source file's POSIX permission bits (`st_mode & 0777`) and bounded
+  extended attributes (`flistxattr`/`fgetxattr`/`fsetxattr`, `<= 64 KiB` names,
+  `<= 1 MiB` aggregate values; `ENOTSUP` is tolerated when the filesystem lacks
+  xattrs).
+* `rename --write` moves the verified inode directly (`RENAME_NOREPLACE`),
+  preserving bytes, mode, inode number, and all xattrs automatically.
+* Durability calls `fsync()` on staged files before publication and `fsync()`
+  on every affected parent directory before emitting a success receipt.
+
+=== Localization & Determinism
+
+* Human CLI text on `stdout` and diagnostics on `stderr` are deterministic
+  `en_US` regardless of `LC_ALL` or `LANG`.
+* JSON receipts use plain compact `json-c` serialization
+  (`JSON_C_TO_STRING_PLAIN | JSON_C_TO_STRING_NOSLASHESCAPE`) with exact
+  locale-neutral field names and lowercase hex SHA-256 digests.
+
+=== Testability & Verification Strategy
+
+Verification layers span five automated tiers executed by `make test`:
+
+1. **Direct C17 unit tests (`tests/test_editor.c`):** links `src/editor.c` +
+   `src/file.c` directly to assert buffer, undo/redo, mode/xattr, CAS conflict,
+   hardlink/symlink, create, rename, and attachment invariants.
+2. **End-to-end CLI & concurrency suite (`tests/run.sh`):** tests every
+   subcommand, BOM/CRLF preservation, 10-iteration competing-process races,
+   `watch`, hostile shell-looking names, bounds, locale invariance (`C.UTF-8`
+   vs `it_IT.UTF-8`), and exit codes `0`/`1`/`2`/`3`.
+3. **Seeded differential property suites (`tests/test_*_random.py`):** four
+   deterministic Python suites (`64` sequences each, plus `20` competing
+   backlink-transaction races) comparing disk state and JSON receipts against
+   independent Python reference models.
+4. **Fault-injection rollback test (`tests/test_backlink_failure.sh`):** uses
+   `LD_PRELOAD` to fail the second `SYS_renameat2` syscall with `ENOSPC`,
+   proving clean reverse-order rollback, byte-identical recovery, and zero
+   stranded temporaries.
+5. **Toolchain & hardening gates (`AGENTS.md`):** strict GCC/Clang builds,
+   ASan/UBSan, static analyzer, reproducibility, and `x86-64` baseline checks
+   prior to external packaging.

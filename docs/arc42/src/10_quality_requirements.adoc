@@ -1,0 +1,104 @@
+// SPDX-License-Identifier: MIT
+[[section-quality-requirements]]
+== Quality Requirements
+
+=== Quality Tree
+
+Structured along ISO/IEC 25010 quality characteristics prioritized for a local
+lossless source-editing authority:
+
+[source,text]
+----
+Synapse Editor Quality (ISO/IEC 25010)
+├── Functional Suitability & Data Integrity
+│   ├── Lossless UTF-8 Byte Preservation (BOM, CRLF, opaque Markdown syntax)
+│   ├── Exact Half-Open Code-Point Boundary Enforcement & Inverse Undo/Redo
+│   └── POSIX Mode & Bounded Extended-Attribute Preservation
+├── Reliability & Recoverability
+│   ├── Dry-Run Preview Default (--write required for disk mutation)
+│   ├── Double CAS Conflict Detection (SHA-256 + dev/ino + parent rebinding)
+│   ├── Atomic Publication (renameat2 RENAME_EXCHANGE / RENAME_NOREPLACE)
+│   └── Multi-File Reverse-Order Rollback & Zero Stranded Temporaries
+├── Security
+│   ├── Descriptor-Relative O_NOFOLLOW Traversal & Single-Link Enforcement
+│   ├── Current-User Ownership & Mode-0600 Private File Creation
+│   ├── Zero Shell Evaluation, Zero Network Access & Path-Free JSON Receipts
+│   └── Hardened C17 Compilation (PIE, Full RELRO, _FORTIFY_SOURCE=3)
+├── Performance Efficiency & Determinism
+│   ├── Hard Compile-Time Memory, Operation, File & Watch Timeout Bounds
+│   └── Locale-Neutral JSON & Deterministic en_US Human Presentation
+└── Maintainability & Portability
+    ├── Exact-Major JSON Contracts Without Premature Alpha C ABI Freeze
+    └── Reproducible x86-64 Baseline Builds & Independent Test Suites
+----
+
+=== Quality Scenarios
+
+[cols="2,3,3,3",options="header"]
+|===
+|Category |Stimulus & Environment |Expected Response |Measure
+
+|Functional Integrity
+|A note containing UTF-8 BOM, CRLF endings, YAML tags, and unknown fenced blocks
+ is inspected and edited by `apply --write` (including replace + undo + redo).
+|Only explicitly addressed `[startByte, endByte)` slices change; surrounding
+ bytes, POSIX mode, and bounded `user.*` xattrs remain identical; no-op
+ `--write` preserves the original inode.
+|`build/test-editor` and `tests/run.sh` assert byte-for-byte equality, mode
+ (`0640`), xattr round-trip, and unchanged inode on no-op `--write`.
+
+|Reliability (Single-File Concurrency)
+|Two processes concurrently run `apply --write`, `create --write`,
+ `rename --write`, or `import-attachment --write` against the same target or
+ source.
+|Exactly one writer/creator/renamer wins (`exit 0`); the competitor exits `3`
+ with zero silent overwrite and zero leftover `.synapse-editor-*.tmp` files.
+ Concurrent `import-attachment --collision deduplicate` of identical bytes
+ converges to 1 `imported=true` and 1 `deduplicated=true`.
+|`tests/run.sh` passes 10/10 iterations for each race class (`apply`, `create`,
+ `rename` same-source and same-destination, `import-attachment` `fail` and
+ `deduplicate`) with `0` stranded temporaries.
+
+|Reliability (Multi-File Atomicity & Rollback)
+|A `rewrite-backlinks --write` transaction updates multiple notes while either
+ a competing transaction races, one member has a stale base, or the 2nd
+ `SYS_renameat2` syscall fails with `ENOSPC`.
+|Stale member rejects before any exchange (`exit 3`); competing transactions
+ have 1 all-file winner and 1 loser (`exit 3`); injected `ENOSPC` rolls back
+ the 1st exchange in reverse order (`exit 1`) leaving all files byte-identical
+ and zero temporaries.
+|`tests/test_backlink_random.py` passes 64 seeded multi-file sequences, stale
+ member check, and 20/20 competing-transaction races;
+ `tests/test_backlink_failure.sh` (`LD_PRELOAD`) passes 100% rollback and
+ subsequent retry.
+
+|Security (Hostile Paths & Inputs)
+|Caller supplies symlinks, hardlinked files (`st_nlink > 1`), `..` traversal,
+ hidden `.`-prefixed IDs, group/world-writable parents (`0777`), `.md`
+ attachment IDs, shell metacharacters, split UTF-8 ranges, or embedded NUL.
+|All hostile paths, links, permissions, and malformed payloads fail closed
+ without mutating target files or executing shell commands; shell-looking names
+ remain literal data.
+|`build/test-editor`, `tests/run.sh`, `tests/test_create_random.py` (64 seqs),
+ `tests/test_rename_random.py` (64 seqs), and `tests/test_attachment_random.py`
+ (64 seqs) pass with `0` unauthorized mutations or path escapes.
+
+|Performance & Resource Bounds
+|Caller submits an oversized document (`16 MiB + 1 B`), attachment
+ (`64 MiB + 1 B`), plan (`8 MiB + 1 B`), >4,096 operations, or watch timeout
+ `> 30,000 ms`; unrelated files change in a watched directory.
+|Oversized inputs fail closed (`exit 1` or `2`); `watch` bounds wait by
+ `CLOCK_MONOTONIC` and ignores unrelated sibling events after identity/hash
+ recheck.
+|`tests/run.sh` asserts rejection of every boundary overflow and confirms
+ `watch` returns `changed=false` on unrelated directory writes and `changed=true`
+ on target edits.
+
+|Determinism & Locale Neutrality
+|Identical `inspect`, `apply`, `create`, `rename`, `import-attachment`, and
+ `watch` commands run under `LC_ALL=C.UTF-8` and `LC_ALL=it_IT.UTF-8`.
+|Output bytes are bit-for-bit identical across locales and never contain
+ absolute host paths.
+|`tests/run.sh` passes `cmp` between `C.UTF-8` and `it_IT.UTF-8` outputs for
+ every command and asserts host path absence in JSON receipts.
+|===

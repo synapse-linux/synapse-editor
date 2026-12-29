@@ -1,0 +1,68 @@
+// SPDX-License-Identifier: MIT
+[[section-architecture-constraints]]
+== Architecture Constraints
+
+=== Technical Constraints
+
+[cols="2,5",options="header"]
+|===
+|Constraint |Background & Impact
+
+|C17 Native Core (`-std=c17`)
+|Built with `-O2 -g -std=c17 -Wall -Wextra -Wpedantic -Werror`,
+ `-D_FORTIFY_SOURCE=3`, `-fstack-protector-strong`, `-fPIE`,
+ `-Wl,-z,relro,-z,now -pie`, `-march=x86-64 -mtune=generic`, and prefix-map
+ reproducibility flags (`Makefile`).
+
+|Linux Kernel Syscall Dependency
+|Requires Linux `renameat2(RENAME_EXCHANGE)` and `renameat2(RENAME_NOREPLACE)`,
+ `openat(..., O_NOFOLLOW)`, `flock(LOCK_EX \| LOCK_NB)`, `getrandom()`,
+ `inotify` via `/proc/self/fd/<fd>`, and `CLOCK_MONOTONIC`. No weaker `rename(2)`
+ fallback is permitted.
+
+|Minimal Runtime Dependencies
+|Links only standard C/POSIX `libc`, `json-c` (JSON parsing/serialization), and
+ OpenSSL `libcrypto` (`EVP_sha256`). Zero daemon, zero network stack, zero GUI
+ or scripting runtime dependency.
+
+|CLI-Only Authority in Alpha
+|No installed C headers or shared-library ABI in `0.1.0-alpha.*`
+ (link:../../adr/0002-cli-json-authority-no-alpha-abi.md[ADR 0002]). Behavior
+ must be proven via versioned direct-`argv` JSON contracts first.
+
+|Single-User Safe Filesystem Profile
+|Operates exclusively on current-user-owned (`st_uid == geteuid()`) regular
+ files with one hard link (`st_nlink == 1`) under owned, non-group/world-writable
+ directories (`(st_mode & 0022) == 0`).
+|===
+
+=== Organizational & Convention Constraints
+
+[cols="2,5",options="header"]
+|===
+|Constraint |Background & Impact
+
+|MIT Licensing & SPDX Provenance
+|All first-party source, tests, build definitions, and documentation carry the
+ MIT License (`LICENSE`) and `SPDX-License-Identifier: MIT` markers. Third-party
+ dependencies retain their own licenses and notices.
+
+|Localization Policy
+|Human CLI output is deterministic `en_US` regardless of `LC_ALL`/`LANG`;
+ machine JSON contracts and error identifiers are strictly locale-neutral.
+
+|Strict Domain Separation
+|Markdown parsing, link resolution, and semantic range discovery belong to
+ Synapse Doc. Synapse Editor owns only raw lossless byte buffers, bounded
+ history, CAS conflict detection, watching, and atomic publication.
+
+|Git Flow & Packaging Boundary
+|Feature work branches from and returns to `develop` (`main` holds accepted
+ release history). Packaging belongs solely in `synapse-pkgbuilds/synapse-editor`;
+ do not add a `PKGBUILD` here or compose into Synapse OS prior to acceptance.
+
+|Qualification Scope Honesty
+|Only synthetic test workspaces were written during Alpha qualification.
+ Collaborative sessions, formatting commands, crash-journal recovery, remote
+ attachment fetches, and live OS composition remain deferred gates.
+|===
